@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -246,6 +247,13 @@ func TestParseOSLevel(t *testing.T) {
 
 	_, err = ParseOSLevel([]byte("7.3.0.0"))
 	assert.Error(t, err)
+
+	// As printed by AIX 7.2 with a damaged RPM database.
+	lvl, err = ParseOSLevel([]byte("error: db4 error(22) from dbenv->open: Invalid argument\n" +
+		"error: cannot open Packages database in /opt/freeware/packages\n7200-04-02-2027\n"))
+	require.NoError(t, err)
+	assert.Equal(t, "7200-04-02-2027", lvl.Raw)
+	assert.Equal(t, "7.2", lvl.Version)
 }
 
 func TestIsFileOwnedByPackage(t *testing.T) {
@@ -269,6 +277,18 @@ func TestIsFileOwnedByPackage(t *testing.T) {
 	ok, err = IsFileOwnedByPackage(context.Background(), r, "/etc/new", false)
 	require.NoError(t, err)
 	assert.False(t, ok)
+
+	// AIX 7.2 prints nothing and exits with status 1.
+	exit1 := &CommandError{Name: CmdLslpp, Err: exec.Command("/bin/sh", "-c", "exit 1").Run()}
+	r = newFakeRunner().on("/usr/bin/lslpp -w /etc/new", "", exit1)
+	ok, err = IsFileOwnedByPackage(context.Background(), r, "/etc/new", false)
+	require.NoError(t, err)
+	assert.False(t, ok)
+
+	// No output because the command could not run at all is still an error.
+	r = newFakeRunner().on("/usr/bin/lslpp -w /etc/x", "", exec.ErrNotFound)
+	_, err = IsFileOwnedByPackage(context.Background(), r, "/etc/x", false)
+	assert.Error(t, err)
 
 	r = newFakeRunner().on("/usr/bin/lslpp -w /etc/x", "odd failure", errExit)
 	_, err = IsFileOwnedByPackage(context.Background(), r, "/etc/x", false)

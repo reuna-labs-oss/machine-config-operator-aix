@@ -1,9 +1,12 @@
 package aix
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
+	"os/exec"
 	"regexp"
 	"strings"
 	"time"
@@ -74,12 +77,20 @@ type OSLevel struct {
 
 var oslevelRE = regexp.MustCompile(`^(\d)(\d)00-(\d{2})-(\d{2})-(\d{4})$`)
 
-// ParseOSLevel parses `oslevel -s` output.
+// ParseOSLevel parses `oslevel -s` output. oslevel also queries the RPM
+// database, and prints that database's errors before the level if it is
+// damaged, so lines that are not a level are ignored.
 func ParseOSLevel(out []byte) (OSLevel, error) {
-	raw := strings.TrimSpace(string(out))
-	m := oslevelRE.FindStringSubmatch(raw)
+	var raw string
+	var m []string
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if match := oslevelRE.FindStringSubmatch(line); match != nil {
+			raw, m = line, match
+		}
+	}
 	if m == nil {
-		return OSLevel{}, fmt.Errorf("unexpected oslevel -s output %q", raw)
+		return OSLevel{}, fmt.Errorf("unexpected oslevel -s output %q", strings.TrimSpace(string(out)))
 	}
 	lvl := OSLevel{Raw: raw, Version: m[1] + "." + m[2], TL: m[3], SP: m[4], BuildDate: m[5]}
 	lvl.MajorMinor = [2]int{int(m[1][0] - '0'), int(m[2][0] - '0')}
@@ -121,6 +132,13 @@ func ParseLslppW(out []byte, path string) bool {
 	return false
 }
 
+// failedSilently reports whether a command exited with status 1 and printed
+// nothing. lslpp -w on AIX 7.2 does this for a file that no fileset owns.
+func failedSilently(out []byte, err error) bool {
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && len(bytes.TrimSpace(out)) == 0
+}
+
 // IsFileOwnedByPackage reports whether path belongs to an installp fileset or,
 // when the AIX Toolbox RPM database is present, to an RPM. This decides
 // whether the daemon keeps a pristine ".orig" copy before overwriting a file,
@@ -130,7 +148,7 @@ func IsFileOwnedByPackage(ctx context.Context, r Runner, path string, haveRPM bo
 	switch {
 	case err == nil && ParseLslppW(out, path):
 		return true, nil
-	case err != nil && !hasMessageCode(out, msgLslppNoMatch):
+	case err != nil && !hasMessageCode(out, msgLslppNoMatch) && !failedSilently(out, err):
 		return false, fmt.Errorf("checking fileset ownership of %s: %w", path, err)
 	}
 	if !haveRPM {
