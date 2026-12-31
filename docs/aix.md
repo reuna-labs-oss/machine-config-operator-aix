@@ -72,8 +72,8 @@ clears the hash, which on AIX would allow login without a password.
 Other host mechanics:
 
 - **Boot ID:** AIX has no `/proc/sys/kernel/random/boot_id`. The daemon derives
-  a stable ID from the `who -b` boot record, which is enough to tell whether
-  the node rebooted.
+  a stable ID from the `who -b` boot record. It must equal the boot ID that the
+  AIX kubelet reports, or the daemon never reports a reboot as complete.
 - **Config drift:** fsnotify has no AIX backend. Instead, the on-disk state is
   re-validated every minute with the same checks the inotify monitor runs.
   Each distinct drift is reported once.

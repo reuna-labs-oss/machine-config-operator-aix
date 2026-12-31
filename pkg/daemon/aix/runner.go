@@ -29,6 +29,7 @@ const (
 	CmdShutdown = "/usr/sbin/shutdown"
 	CmdNohup    = "/usr/bin/nohup"
 	CmdWho      = "/usr/bin/who"
+	CmdEnv      = "/usr/bin/env"
 	CmdOslevel  = "/usr/bin/oslevel"
 	CmdLslpp    = "/usr/bin/lslpp"
 	CmdRpm      = "/usr/bin/rpm"

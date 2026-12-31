@@ -3,16 +3,19 @@ package aix
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 )
 
-// ParseWhoBoot extracts the boot timestamp from `who -b` output, e.g.
+// ParseWhoBoot returns the boot time from `who -b` output, e.g.
 //
 //	.        system boot  Nov 03 10:21
-func ParseWhoBoot(out []byte) (string, error) {
+//
+// The command must run in the C locale with TZ=UTC0. AIX prints no year; it is
+// taken from now, moving back one year if that would put the boot in the future.
+func ParseWhoBoot(out []byte, now time.Time) (time.Time, error) {
 	const marker = "system boot"
 	for _, line := range strings.Split(string(out), "\n") {
 		i := strings.Index(line, marker)
@@ -20,31 +23,43 @@ func ParseWhoBoot(out []byte) (string, error) {
 			continue
 		}
 		ts := strings.Join(strings.Fields(line[i+len(marker):]), " ")
-		if ts == "" {
-			break
+		t, err := time.Parse("Jan 2 15:04", ts)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("unrecognised boot time %q: %w", ts, err)
 		}
-		return ts, nil
+		now = now.UTC()
+		t = time.Date(now.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), 0, 0, time.UTC)
+		if t.After(now.Add(24 * time.Hour)) {
+			t = t.AddDate(-1, 0, 0)
+		}
+		return t, nil
 	}
-	return "", fmt.Errorf("no system boot record in who -b output %q", strings.TrimSpace(string(out)))
+	return time.Time{}, fmt.Errorf("no system boot record in who -b output %q", strings.TrimSpace(string(out)))
 }
 
 // BootID returns a stable identifier for the current boot. AIX has no
 // equivalent of Linux's /proc/sys/kernel/random/boot_id, so the ID is derived
-// from the boot record in /etc/utmp as reported by `who -b`. The daemon only
-// compares boot IDs for equality, to tell whether the node rebooted.
+// from the boot record in /etc/utmp as reported by `who -b`.
+//
+// It must equal the boot ID in the node status: the daemon reports a reboot as
+// complete only once the kubelet reports the daemon's own boot ID. So this is
+// the same derivation as pkg/kubelet/aixstats in the AIX kubelet, and the tests
+// of both check the same example.
 func BootID(ctx context.Context, r Runner) (string, error) {
-	out, err := r.Run(ctx, CmdWho, "-b")
+	return bootID(ctx, r, time.Now())
+}
+
+func bootID(ctx context.Context, r Runner, now time.Time) (string, error) {
+	out, err := r.Run(ctx, CmdEnv, "TZ=UTC0", CmdWho, "-b")
 	if err != nil {
 		return "", fmt.Errorf("reading boot time: %w", err)
 	}
-	ts, err := ParseWhoBoot(out)
+	t, err := ParseWhoBoot(out, now)
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256([]byte("aix-boot:" + ts))
-	h := hex.EncodeToString(sum[:16])
-	// Format like a UUID so it looks like the Linux boot_id in logs and annotations.
-	return fmt.Sprintf("%s-%s-%s-%s-%s", h[0:8], h[8:12], h[12:16], h[16:20], h[20:32]), nil
+	sum := sha256.Sum256([]byte("aix-boot:" + t.Format(time.RFC3339)))
+	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16]), nil
 }
 
 // OSLevel is the parsed output of `oslevel -s`, e.g. 7300-02-01-2346.

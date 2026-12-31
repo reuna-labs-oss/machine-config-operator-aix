@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	ign3types "github.com/coreos/ignition/v2/config/v3_5/types"
+	ign3types "github.com/coreos/ignition/v2/config/v3_6/types"
 	mcfgv1 "github.com/openshift/api/machineconfiguration/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -211,23 +211,26 @@ func TestSubsystemForUnit(t *testing.T) {
 }
 
 func TestBootID(t *testing.T) {
-	r := newFakeRunner().on("/usr/bin/who -b", "   .        system boot  Nov 03 10:21    \n", nil)
-	id1, err := BootID(context.Background(), r)
-	require.NoError(t, err)
-	assert.Regexp(t, `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`, id1)
+	now := time.Date(2026, time.December, 31, 12, 0, 0, 0, time.UTC)
+	id := func(out string, now time.Time) string {
+		t.Helper()
+		id, err := bootID(context.Background(), newFakeRunner().on("/usr/bin/env TZ=UTC0 /usr/bin/who -b", out, nil), now)
+		require.NoError(t, err)
+		return id
+	}
 
-	r2 := newFakeRunner().on("/usr/bin/who -b", "   .        system boot Nov 03 10:21\n", nil)
-	id2, err := BootID(context.Background(), r2)
-	require.NoError(t, err)
-	assert.Equal(t, id1, id2, "whitespace must not change the boot ID")
+	// The AIX kubelet's TestBootIDFromTime checks the same time and ID. If they
+	// differ, the daemon waits forever for the kubelet to report a reboot.
+	const want = "6b9cb01f-e58f-aae9-191c-b096e91491d6"
+	assert.Equal(t, want, id("   .        system boot  Nov 04 07:12    \n", now))
+	assert.Equal(t, want, id("   .        system boot Nov 4 07:12\n", now), "whitespace must not change the boot ID")
+	assert.Equal(t, want, id("   .        system boot  Nov 04 07:12\n", now.AddDate(0, 0, 10)), "a new year must not change the boot ID")
+	assert.NotEqual(t, want, id("   .        system boot  Nov 04 08:02\n", now))
 
-	r3 := newFakeRunner().on("/usr/bin/who -b", "   .        system boot  Nov 03 11:02\n", nil)
-	id3, err := BootID(context.Background(), r3)
-	require.NoError(t, err)
-	assert.NotEqual(t, id1, id3)
-
-	_, err = BootID(context.Background(), newFakeRunner().on("/usr/bin/who -b", "\n", nil))
-	assert.Error(t, err)
+	for _, out := range []string{"\n", "   .        system boot  Xyz 04 07:12\n"} {
+		_, err := BootID(context.Background(), newFakeRunner().on("/usr/bin/env TZ=UTC0 /usr/bin/who -b", out, nil))
+		assert.Error(t, err, out)
+	}
 }
 
 func TestParseOSLevel(t *testing.T) {
