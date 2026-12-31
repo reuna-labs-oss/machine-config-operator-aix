@@ -879,7 +879,7 @@ var _ = g.Describe("[sig-mco][Suite:openshift/machine-config-operator/longdurati
 	})
 
 	g.It("[PolarionID:77784][OTP] Implement a Controller Path for Managing User-Data Secrets and Rotating MCS TLS Certificates [Disruptive]", func() {
-		skipTestIfWorkersCannotBeScaled(oc.AsAdmin())
+		SkipTestIfWorkersCannotBeScaled(oc.AsAdmin())
 
 		var (
 			mcsCaSecret                 = NewSecret(oc.AsAdmin(), "openshift-machine-config-operator", "machine-config-server-ca")
@@ -914,7 +914,7 @@ var _ = g.Describe("[sig-mco][Suite:openshift/machine-config-operator/longdurati
 		logger.Infof("OK!\n")
 
 		exutil.By("Verify if able to add new worker node.")
-		ms := GetValidManagedMachineResource(oc.AsAdmin())
+		ms := OrFail(GetValidManagedMachineResource(oc.AsAdmin()))
 
 		o.Expect(ms.AddToScale(1)).NotTo(o.HaveOccurred())
 
@@ -1113,7 +1113,7 @@ var _ = g.Describe("[sig-mco][Suite:openshift/machine-config-operator/longdurati
 		logger.Infof("OK!\n")
 	})
 
-	g.It("[PolarionID:65208][OTP] Check the visibility of certificates [Serial]", func() {
+	g.It("[PolarionID:65208][OTP] Check the visibility of certificates [Serial]", g.Label("known-issue-no-skip: OCPBUGS-144923"), func() {
 		var (
 			cc   = NewControllerConfig(oc.AsAdmin(), "machine-config-controller")
 			mMcp = NewMachineConfigPool(oc.AsAdmin(), MachineConfigPoolMaster)

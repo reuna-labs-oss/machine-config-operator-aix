@@ -21,7 +21,7 @@ import (
 	"syscall"
 	"time"
 
-	ign3types "github.com/coreos/ignition/v2/config/v3_5/types"
+	ign3types "github.com/coreos/ignition/v2/config/v3_6/types"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/renameio"
 	"github.com/openshift/api/features"
@@ -793,25 +793,13 @@ func (dn *Daemon) syncNode(key string) error {
 	}
 
 	if node.Annotations[constants.MachineConfigDaemonPostConfigAction] == constants.MachineConfigDaemonStateRebooting {
-		klog.Info("Detected Rebooting Annotation, applying MCN.")
-		err := upgrademonitor.GenerateAndApplyMachineConfigNodes(
-			&upgrademonitor.Condition{State: mcfgv1.MachineConfigNodeUpdateRebooted, Reason: string(mcfgv1.MachineConfigNodeUpdateRebooted), Message: "Node has rebooted"},
-			nil,
-			metav1.ConditionTrue,
-			metav1.ConditionFalse,
-			node,
-			dn.mcfgClient,
-			dn.fgHandler,
-			pool,
-		)
+		complete, err := dn.reportCompletedReboot(node, pool)
 		if err != nil {
-			klog.Errorf("Error making MCN for Rebooted: %v", err)
+			klog.Errorf("Error reporting completed reboot for node %s: %v", node.Name, err)
 		}
-		removeRebooting := make(map[string]string)
-		removeRebooting[constants.MachineConfigDaemonPostConfigAction] = ""
-		_, err = dn.nodeWriter.SetAnnotations(removeRebooting)
-		if err != nil {
-			klog.Errorf("Could not unset rebooting Anno: %v", err)
+		if !complete {
+			// Retry without degrading the node or blocking daemon startup.
+			dn.queue.AddAfter(key, 10*time.Second)
 		}
 	}
 
@@ -948,6 +936,43 @@ func (dn *Daemon) syncNode(key string) error {
 	}
 	klog.V(4).Infof("Node %s is already synced", node.Name)
 	return nil
+}
+
+// reportCompletedReboot records an MCO reboot only after kubelet reports this boot.
+// It leaves the rebooting annotation in place until the status and marker are written.
+func (dn *Daemon) reportCompletedReboot(node *corev1.Node, pool string) (bool, error) {
+	if dn.bootID == "" || node.Status.NodeInfo.BootID != dn.bootID {
+		klog.V(2).Infof("Waiting for node %s to report the daemon's boot ID", node.Name)
+		return false, nil
+	}
+	// The upgrade monitor does not create an MCN for a pending or provisioning
+	// node, so a nil error in those phases does not guarantee status was written.
+	if node.Status.Phase == corev1.NodePending || node.Status.Phase == corev1.NodePhase("Provisioning") {
+		return false, nil
+	}
+
+	klog.Info("Detected Rebooting Annotation, applying MCN.")
+	if err := upgrademonitor.GenerateAndApplyMachineConfigNodes(
+		&upgrademonitor.Condition{State: mcfgv1.MachineConfigNodeUpdateRebooted, Reason: string(mcfgv1.MachineConfigNodeUpdateRebooted), Message: "Node has rebooted"},
+		nil,
+		metav1.ConditionTrue,
+		metav1.ConditionFalse,
+		node,
+		dn.mcfgClient,
+		dn.fgHandler,
+		pool,
+	); err != nil {
+		return false, fmt.Errorf("updating rebooted MCN condition: %w", err)
+	}
+
+	_, err := dn.nodeWriter.SetAnnotations(map[string]string{
+		constants.MachineConfigDaemonPostConfigAction:                "",
+		constants.MachineConfigDaemonLastObservedBootIDAnnotationKey: dn.bootID,
+	})
+	if err != nil {
+		return false, fmt.Errorf("recording rebooted boot ID: %w", err)
+	}
+	return true, nil
 }
 
 // Validates that the on-disk state matches the currently applied machineconfig
@@ -1281,6 +1306,7 @@ func (dn *Daemon) RunFirstbootCompleteMachineconfig(machineConfigFile string) er
 	if !newEnough || !skopeoSupportsMultiArchSigstore(mc.Spec.OSImageURL) || !dn.NodeUpdaterClient.SupportsContainerStorageRebase() {
 		logSystem("rpm-ostree or skopeo is not new enough for new-format image; forcing an update via container and queuing immediate reboot")
 		if err := dn.InplaceUpdateViaNewContainer(mc.Spec.OSImageURL); err != nil {
+			sendMCSFirstbootFailureReport(&mc, mc.Spec.OSImageURL, err)
 			return err
 		}
 		rebootCmd := rebootCommand("extra reboot for in-place update", dn.os.IsCoreOSVariant())
@@ -1335,8 +1361,12 @@ func (dn *Daemon) RunFirstbootCompleteMachineconfig(machineConfigFile string) er
 	// This "false" is a compatibility for IBM's use case, where they are using the MCD to write the full configuration instead of just
 	// the encapsulated config. This shouldn't affect normal OCP operations, but will allow anyone using this code to write configs to
 	// still get the kubelet cert
+
 	err = dn.update(oldConfig, &mc, false, true)
 	if err != nil {
+		// Best-effort: tell MCS we failed so the cluster can surface an alert
+		// before this node has kubelet or API access.
+		sendMCSFirstbootFailureReport(&mc, mc.Spec.OSImageURL, err)
 		return err
 	}
 
@@ -2029,10 +2059,20 @@ func upgradeHackFor44AndBelow() error {
 
 // Remove artifacts used by ignition, that the MCO should no longer
 // use since the machine is up.
-// Currently removes the systemd preset file written by Ignition.
+// Removes the systemd preset file written by Ignition, along with the MCS
+// connection details used to report firstboot pivot failures. The latter are
+// only consulted before the node joins the cluster, so reaching this point
+// means they are spent; leaving them behind would strand a copy of the MCS
+// root CA that nothing ever refreshes.
 func removeIgnitionArtifacts() error {
-	if err := os.Remove(constants.IgnitionSystemdPresetFile); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("failed to remove Ignition-written systemd preset file: %w", err)
+	for _, path := range []string{
+		constants.IgnitionSystemdPresetFile,
+		constants.FirstbootMCSConnectionInfoFilePath,
+		constants.FirstbootMCSRootCABundlePath,
+	} {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("failed to remove Ignition-written file %s: %w", path, err)
+		}
 	}
 	return nil
 }

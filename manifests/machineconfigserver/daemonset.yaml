@@ -23,9 +23,13 @@ spec:
         args:
           - "start"
           - "--apiserver-url={{.APIServerURL}}"
+          - "--mcs-url={{.MCSURL}}"
           - "--payload-version={{.ReleaseVersion}}"
           - "--tls-cipher-suites={{join .TLSCipherSuites ","}}"
           - "--tls-min-version={{.TLSMinVersion}}"
+          {{- if .TLSGroups }}
+          - "--tls-curve-preferences={{join .TLSGroups ","}}"
+          {{- end }}
           - "--v={{.LogLevel}}"
         ports:
         - containerPort: 22623
