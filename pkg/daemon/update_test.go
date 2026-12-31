@@ -12,12 +12,14 @@ import (
 	"reflect"
 	"runtime"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
-	ign3types "github.com/coreos/ignition/v2/config/v3_5/types"
+	ign3types "github.com/coreos/ignition/v2/config/v3_6/types"
 	mcfgv1 "github.com/openshift/api/machineconfiguration/v1"
 	opv1 "github.com/openshift/api/operator/v1"
+	"github.com/openshift/machine-config-operator/pkg/apihelpers"
 	ctrlcommon "github.com/openshift/machine-config-operator/pkg/controller/common"
 	"github.com/openshift/machine-config-operator/pkg/daemon/constants"
 	"github.com/openshift/machine-config-operator/pkg/daemon/osrelease"
@@ -50,7 +52,7 @@ func setupTempDirWithEtc(t *testing.T) (string, func()) {
 	// Stub out a test directory structure -- we need to create /etc so createOrigFile can use it
 	etcDir := filepath.Join(testDir, "etc")
 	err := os.MkdirAll(etcDir, 0o755)
-	require.Nil(t, err)
+	require.NoError(t, err)
 
 	oldOrigParentDirPath := origParentDirPath
 	oldNoOrigParentDirPath := noOrigParentDirPath
@@ -82,6 +84,59 @@ func TestRunCmdSync(t *testing.T) {
 
 	err = runCmdSync("false", "something")
 	assert.NotNil(t, err)
+}
+
+func TestSkopeoVersionSupportsMultiArchSigstore(t *testing.T) {
+	tests := []struct {
+		name     string
+		version  string
+		expected bool
+	}{
+		{
+			name:     "downstream build meets 1.22.2 minimum",
+			version:  "1.22.2-mr45",
+			expected: true,
+		},
+		{
+			name:     "release meets 1.22.2 minimum",
+			version:  "1.22.2",
+			expected: true,
+		},
+		{
+			name:     "release is below 1.22.2",
+			version:  "1.22.1",
+			expected: false,
+		},
+		{
+			name:     "downstream build is below 1.22.2",
+			version:  "1.22.1-mr45",
+			expected: false,
+		},
+		{
+			name:     "release is above 1.22.2",
+			version:  "1.23.0",
+			expected: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			binDir := t.TempDir()
+			skopeoPath := filepath.Join(binDir, "skopeo")
+			script := fmt.Sprintf("#!/bin/sh\nprintf 'skopeo version %s commit: deadbeef\\n'\n", tt.version)
+			require.NoError(t, os.WriteFile(skopeoPath, []byte(script), 0o755))
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			skopeoVersionChecked = sync.Once{}
+			skopeoVersionNewEnough = false
+			t.Cleanup(func() {
+				skopeoVersionChecked = sync.Once{}
+				skopeoVersionNewEnough = false
+			})
+
+			assert.Equal(t, tt.expected, skopeoVersionSupportsMultiArchSigstore())
+		})
+	}
 }
 
 func TestMachineConfigDiff(t *testing.T) {
@@ -1128,4 +1183,88 @@ func TestLegacyExtensionPackageUpgradeScenario(t *testing.T) {
 	}
 
 	require.True(t, foundNewMatch, "Should find a valid package set matching the new OS image state (current packages)")
+}
+
+// TestFRRPeersFileChangeIsNonDisruptive locks the node side of a BGP VIP peer
+// password rotation: the template controller re-renders 00-master with only
+// frr-peers.json changed, and with the default cluster policies that diff
+// maps to the None action, so the update needs neither a drain nor a reboot.
+func TestFRRPeersFileChangeIsNonDisruptive(t *testing.T) {
+	const frrPeersPath = "/etc/kubernetes/static-pod-resources/frr-k8s/frr-peers.json"
+	clusterPolicies := apihelpers.MergeClusterPolicies(opv1.NodeDisruptionPolicyConfig{})
+
+	actions := calculatePostConfigChangeNodeDisruptionActionFromMCDiffs(false, []string{frrPeersPath}, nil, clusterPolicies)
+	assert.Equal(t, []opv1.NodeDisruptionPolicyStatusAction{{Type: opv1.NoneStatusAction}}, actions)
+	assert.False(t, apihelpers.CheckNodeDisruptionActionsForTargetActions(actions, opv1.RebootStatusAction))
+
+	oldIgn := ctrlcommon.NewIgnConfig()
+	newIgn := ctrlcommon.NewIgnConfig()
+	drain, err := isDrainRequiredForNodeDisruptionActions(actions, oldIgn, newIgn)
+	require.NoError(t, err)
+	assert.False(t, drain)
+}
+
+func TestStripIrreconcilableStorageSections(t *testing.T) {
+	ignCfg := ctrlcommon.NewIgnConfig()
+
+	ignCfg.Storage.Files = []ign3types.File{
+		newTestIgnitionFile(0),
+		newTestIgnitionFile(1),
+	}
+	ignCfg.Storage.Disks = []ign3types.Disk{
+		{Device: "/dev/sda"},
+	}
+	ignCfg.Storage.Filesystems = []ign3types.Filesystem{
+		{Device: "/dev/sda1", Path: helpers.StrToPtr("/var/lib/containers"), Format: helpers.StrToPtr("xfs")},
+	}
+	ignCfg.Storage.Raid = []ign3types.Raid{
+		{Name: "md0", Level: helpers.StrToPtr("raid1"), Devices: []ign3types.Device{"/dev/sda1", "/dev/sdb1"}},
+	}
+	ignCfg.Storage.Directories = []ign3types.Directory{
+		{Node: ign3types.Node{Path: "/etc/foo"}},
+	}
+	ignCfg.Storage.Links = []ign3types.Link{
+		{Node: ign3types.Node{Path: "/etc/bar"}, LinkEmbedded1: ign3types.LinkEmbedded1{Target: helpers.StrToPtr("/etc/baz")}},
+	}
+
+	mc := helpers.CreateMachineConfigFromIgnition(ignCfg)
+	mc.Name = "rendered-worker-test"
+	mc.Spec.OSImageURL = "registry.example.com/rhcos:latest"
+	mc.Spec.KernelArguments = []string{"quiet"}
+
+	stripped, err := stripIrreconcilableStorageSections(mc)
+	require.NoError(t, err)
+
+	// Original MC must not be mutated
+	origIgnCfg, err := ctrlcommon.ParseAndConvertConfig(mc.Spec.Config.Raw)
+	require.NoError(t, err)
+	assert.Len(t, origIgnCfg.Storage.Disks, 1, "original disks must be unchanged")
+	assert.Len(t, origIgnCfg.Storage.Filesystems, 1, "original filesystems must be unchanged")
+
+	// Stripped MC should have irreconcilable sections removed
+	strippedIgnCfg, err := ctrlcommon.ParseAndConvertConfig(stripped.Spec.Config.Raw)
+	require.NoError(t, err)
+
+	assert.Empty(t, strippedIgnCfg.Storage.Disks, "disks should be stripped")
+	assert.Empty(t, strippedIgnCfg.Storage.Filesystems, "filesystems should be stripped")
+	assert.Empty(t, strippedIgnCfg.Storage.Raid, "raid should be stripped")
+	assert.Empty(t, strippedIgnCfg.Storage.Directories, "directories should be stripped")
+	assert.Empty(t, strippedIgnCfg.Storage.Links, "links should be stripped")
+
+	// Files must be preserved
+	assert.Len(t, strippedIgnCfg.Storage.Files, 2, "files should be preserved")
+
+	// Non-Ignition fields must be preserved
+	assert.Equal(t, mc.Name, stripped.Name)
+	assert.Equal(t, mc.Spec.OSImageURL, stripped.Spec.OSImageURL)
+	assert.Equal(t, mc.Spec.KernelArguments, stripped.Spec.KernelArguments)
+
+	// The stripped MC should now be reconcilable against an empty MC
+	emptyMC := canonicalizeEmptyMC(nil)
+	_, err = reconcilable(emptyMC, stripped, nil)
+	assert.NoError(t, err, "stripped MC should be reconcilable against an empty MC")
+
+	// The original MC should NOT be reconcilable against an empty MC
+	_, err = reconcilable(emptyMC, mc, nil)
+	assert.Error(t, err, "original MC with storage sections should not be reconcilable against an empty MC")
 }

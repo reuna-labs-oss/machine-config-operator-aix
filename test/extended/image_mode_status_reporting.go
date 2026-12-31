@@ -74,7 +74,7 @@ var _ = g.Describe("[sig-mco][Suite:openshift/machine-config-operator/disruptive
 		}
 	})
 
-	g.It("MachineConfigNode conditions should properly transition on a non-image based update when OCB is enabled in a custom MCP [apigroup:machineconfiguration.openshift.io]", func() {
+	g.It("MachineConfigNode conditions should properly transition on a non-image based update when OCB is enabled in a custom MCP [apigroup:machineconfiguration.openshift.io]", g.Label("known-issue-no-skip: OCPBUGS-142103 only in SNO"), func() {
 		// Create machine config client for test
 		machineConfigClient, clientErr := machineconfigclient.NewForConfig(oc.KubeFramework().ClientConfig())
 		o.Expect(clientErr).NotTo(o.HaveOccurred(), "Error creating client set for test: %s", clientErr)
@@ -328,9 +328,9 @@ func validateMCNTransitions(oc *exutil.CLI, machineConfigClient *machineconfigcl
 	ValidateTransitionThroughConditions(oc, machineConfigClient, nodeToTestName, isImageUpdate)
 	logger.Infof("OK!\n")
 
-	// When an update is complete, all conditions other than `Updated` must be false
-	logger.Infof("Checking all conditions other than 'Updated' are False.")
-	o.Expect(ConfirmUpdatedMCNStatus(machineConfigClient, nodeToTestName)).Should(o.BeTrue(), "Error, all conditions must be 'False' when Updated=True.")
+	// When an update is complete, no update-progress condition should remain active.
+	logger.Infof("Checking the MCN has no active update-progress conditions.")
+	o.Expect(ConfirmUpdatedMCNStatus(machineConfigClient, nodeToTestName)).Should(o.BeTrue(), "Error, the MCN has active update-progress conditions while Updated=True.")
 	logger.Infof("OK!\n")
 
 	return
