@@ -3,6 +3,7 @@ package extended
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -261,7 +262,7 @@ var _ = g.Describe("[sig-mco][Suite:openshift/machine-config-operator/longdurati
 
 	g.It("[PolarionID:75258][OTP] No ordering cycle issues should exist [Disruptive]", func() {
 		exutil.By("Check that there are no ordering cycle problems in the nodes")
-		for _, node := range OrFail[[]*Node](NewNodeList(oc.AsAdmin()).GetAllLinux()) {
+		for _, node := range OrFail(NewNodeList(oc.AsAdmin()).GetAllLinux()) {
 			if node.HasTaintEffectOrFail("NoExecute") {
 				logger.Infof("Skipping node %s since it is tainted with NoExecute and no debug pod can be run in it", node.GetName())
 				continue
@@ -279,10 +280,14 @@ var _ = g.Describe("[sig-mco][Suite:openshift/machine-config-operator/longdurati
 })
 
 func createMcAndVerifyIgnitionVersion(oc *exutil.CLI, stepText, mcName, ignitionVersion string) {
+	// The supported spec versions come from a test-only helper that does not use MCO code, so that the MCO
+	// is checked against an independent expectation.
+	// The regexp ends in "$" to make sure that no more versions than the expected ones are present.
 	var (
 		mcTemplate        = "change-worker-ign-version.yaml"
 		mcp               = GetCompactCompatiblePool(oc.AsAdmin())
-		expectedRDMessage = `parsing Ignition config failed: (unknown|invalid) version\. Supported spec versions: 2\.2,3\.0,3\.1,3\.2,3\.3,3\.4,3\.5$`
+		supportedVersions = regexp.QuoteMeta(strings.Join(exutil.GetSupportedIgnitionSpecVersions(), ","))
+		expectedRDMessage = `parsing Ignition config failed: (unknown|invalid) version\. Supported spec versions: ` + supportedVersions + `$`
 		expectedRDReason  = "^$" // empty string
 	)
 	exutil.By(fmt.Sprintf("Create machine config with %s", stepText))

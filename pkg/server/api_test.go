@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/coreos/go-semver/semver"
+	ign3types "github.com/coreos/ignition/v2/config/v3_6/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
@@ -27,6 +29,10 @@ type mockServer struct {
 
 func (ms *mockServer) GetConfig(pr poolRequest) (*runtime.RawExtension, error) {
 	return ms.GetConfigFn(pr)
+}
+
+func (ms *mockServer) GetFailureReporter() FailureReporter {
+	return nil
 }
 
 type checkResponse func(t *testing.T, response *http.Response)
@@ -60,6 +66,7 @@ func TestAcceptHeaders(t *testing.T) {
 	v3_3 := semver.New("3.3.0")
 	v3_4 := semver.New("3.4.0")
 	v3_5 := semver.New("3.5.0")
+	v3_6 := semver.New("3.6.0")
 	headers := []acceptHeaderScenario{
 		{
 			name:  "IgnV0",
@@ -85,6 +92,25 @@ func TestAcceptHeaders(t *testing.T) {
 				},
 			},
 			versionOut: v2_2,
+		},
+		{
+			name:  "IgnV2_36",
+			input: "application/vnd.coreos.ignition+json;version=3.6.0, */*;q=0.1",
+			headerVals: []acceptHeaderValue{
+				{
+					MIMEType:    "application",
+					MIMESubtype: "vnd.coreos.ignition+json",
+					SemVer:      v3_6,
+					QValue:      float32ToPtr(1.0),
+				},
+				{
+					MIMEType:    "*",
+					MIMESubtype: "*",
+					SemVer:      nil,
+					QValue:      float32ToPtr(0.1),
+				},
+			},
+			versionOut: v3_6,
 		},
 		{
 			name:  "IgnV2_35",
@@ -230,7 +256,7 @@ func TestAcceptHeaders(t *testing.T) {
 					QValue:      float32ToPtr(0.1),
 				},
 			},
-			versionOut: v3_5,
+			versionOut: v3_6,
 		},
 		{
 			name:  "IgnV4_unsupported_major_errors",
@@ -295,6 +321,11 @@ func setV3_4AcceptHeaderOnReq(req *http.Request) *http.Request {
 
 func setV3_5AcceptHeaderOnReq(req *http.Request) *http.Request {
 	req.Header.Set("Accept", "application/vnd.coreos.ignition+json;version=3.5.0, */*;q=0.1")
+	return req
+}
+
+func setV3_6AcceptHeaderOnReq(req *http.Request) *http.Request {
+	req.Header.Set("Accept", "application/vnd.coreos.ignition+json;version=3.6.0, */*;q=0.1")
 	return req
 }
 
@@ -433,6 +464,21 @@ func TestAPIHandler(t *testing.T) {
 				checkBodyLength(t, response, expectedContentLength)
 			},
 		},
+		{
+			name:    "get spec v3_6 config path that exists",
+			request: setV3_6AcceptHeaderOnReq(httptest.NewRequest(http.MethodGet, "http://testrequest/config/master", nil)),
+			serverFunc: func(poolRequest) (*runtime.RawExtension, error) {
+				return &runtime.RawExtension{
+					Raw: helpers.MarshalOrDie(ctrlcommon.NewIgnConfig()),
+				}, nil
+			},
+			checkResponse: func(t *testing.T, response *http.Response) {
+				checkStatus(t, response, http.StatusOK)
+				checkContentType(t, response, "application/json")
+				checkContentLength(t, response, expectedContentLength)
+				checkBodyLength(t, response, expectedContentLength)
+			},
+		},
 	}
 
 	for _, scenario := range scenarios {
@@ -447,6 +493,141 @@ func TestAPIHandler(t *testing.T) {
 			resp := w.Result()
 			defer resp.Body.Close()
 			scenario.checkResponse(t, resp)
+		})
+	}
+}
+
+type servedConfig struct {
+	Ignition struct{ Version string }
+	Storage  struct {
+		Files []struct {
+			Path     string
+			Mode     int
+			Contents struct{ Source string }
+			User     struct{ ID int }
+			Group    struct{ ID int }
+		}
+		Luks []struct {
+			Clevis struct{ Custom struct{ Pin string } }
+		}
+	}
+	Systemd struct {
+		Units []struct {
+			Name     string
+			Enabled  bool
+			Contents string
+		}
+	}
+}
+
+// TestAPIHandlerResponseContent checks the body the MCS serves, not just status and length: file
+// content, mode, ownership and units must survive conversion to the requested spec version, and
+// 3.6-only features must be refused for older versions instead of being silently altered.
+func TestAPIHandlerResponseContent(t *testing.T) {
+	const (
+		unitName     = "mco-api-test.service"
+		unitContents = "[Unit]\nDescription=api test\n"
+		filePath     = "/etc/mco-api-test.conf"
+		fileSource   = "data:,hello"
+		uid, gid     = 1000, 1001
+	)
+
+	newConfig := func(mode int) ign3types.Config {
+		enabled, u, g := true, uid, gid
+		cfg := ctrlcommon.NewIgnConfig()
+		cfg.Storage.Files = []ign3types.File{{
+			Node: ign3types.Node{
+				Path:  filePath,
+				User:  ign3types.NodeUser{ID: &u},
+				Group: ign3types.NodeGroup{ID: &g},
+			},
+			FileEmbedded1: ign3types.FileEmbedded1{
+				Mode:     &mode,
+				Contents: ign3types.Resource{Source: helpers.StrToPtr(fileSource)},
+			},
+		}}
+		cfg.Systemd.Units = []ign3types.Unit{{
+			Name:     unitName,
+			Enabled:  &enabled,
+			Contents: helpers.StrToPtr(unitContents),
+		}}
+		return cfg
+	}
+	withCustomPin := func(cfg ign3types.Config) ign3types.Config {
+		cfg.Storage.Luks = []ign3types.Luks{{
+			Name:   "luks-custom",
+			Device: helpers.StrToPtr("/dev/sdb"),
+			Clevis: ign3types.Clevis{Custom: ign3types.ClevisCustom{
+				Pin:    helpers.StrToPtr("mypin"),
+				Config: helpers.StrToPtr("{}"),
+			}},
+		}}
+		return cfg
+	}
+	acceptVersion := func(version string) string {
+		return fmt.Sprintf("application/vnd.coreos.ignition+json;version=%s, */*;q=0.1", version)
+	}
+
+	testCases := []struct {
+		name       string
+		config     ign3types.Config
+		accept     string
+		wantStatus int
+		wantMode   int
+		wantPin    string
+	}{
+		{name: "3.6 keeps ordinary mode", config: newConfig(0o640), accept: acceptVersion("3.6.0"), wantStatus: http.StatusOK, wantMode: 0o640},
+		{name: "3.6 keeps special mode bits", config: newConfig(0o4755), accept: acceptVersion("3.6.0"), wantStatus: http.StatusOK, wantMode: 0o4755},
+		{name: "3.5 keeps ordinary mode", config: newConfig(0o640), accept: acceptVersion("3.5.0"), wantStatus: http.StatusOK, wantMode: 0o640},
+		{name: "3.2 keeps ordinary mode", config: newConfig(0o640), accept: acceptVersion("3.2.0"), wantStatus: http.StatusOK, wantMode: 0o640},
+		{name: "2.2 keeps ordinary mode", config: newConfig(0o640), accept: "application/vnd.coreos.ignition+json; version=2.4.0, application/vnd.coreos.ignition+json; version=1; q=0.5, */*; q=0.1", wantStatus: http.StatusOK, wantMode: 0o640},
+		{name: "3.5 refuses special mode bits", config: newConfig(0o4755), accept: acceptVersion("3.5.0"), wantStatus: http.StatusInternalServerError},
+		{name: "3.2 refuses special mode bits", config: newConfig(0o4755), accept: acceptVersion("3.2.0"), wantStatus: http.StatusInternalServerError},
+		{name: "3.6 serves custom clevis pin", config: withCustomPin(newConfig(0o640)), accept: acceptVersion("3.6.0"), wantStatus: http.StatusOK, wantMode: 0o640, wantPin: "mypin"},
+		{name: "3.5 refuses custom clevis pin", config: withCustomPin(newConfig(0o640)), accept: acceptVersion("3.5.0"), wantStatus: http.StatusInternalServerError},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://testrequest/config/master", nil)
+			req.Header.Set("Accept", tc.accept)
+			ms := &mockServer{GetConfigFn: func(poolRequest) (*runtime.RawExtension, error) {
+				return &runtime.RawExtension{Raw: helpers.MarshalOrDie(tc.config)}, nil
+			}}
+
+			w := httptest.NewRecorder()
+			NewServerAPIHandler(ms).ServeHTTP(w, req)
+			resp := w.Result()
+			defer resp.Body.Close()
+
+			require.Equal(t, tc.wantStatus, resp.StatusCode)
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			if tc.wantStatus != http.StatusOK {
+				assert.Empty(t, body)
+				return
+			}
+
+			var got servedConfig
+			require.NoError(t, json.Unmarshal(body, &got))
+
+			require.Len(t, got.Storage.Files, 1)
+			f := got.Storage.Files[0]
+			assert.Equal(t, filePath, f.Path)
+			assert.Equal(t, tc.wantMode, f.Mode)
+			assert.Equal(t, fileSource, f.Contents.Source)
+			assert.Equal(t, uid, f.User.ID)
+			assert.Equal(t, gid, f.Group.ID)
+
+			require.Len(t, got.Systemd.Units, 1)
+			assert.Equal(t, unitName, got.Systemd.Units[0].Name)
+			assert.True(t, got.Systemd.Units[0].Enabled)
+			assert.Equal(t, unitContents, got.Systemd.Units[0].Contents)
+
+			if tc.wantPin != "" {
+				require.Len(t, got.Storage.Luks, 1)
+				assert.Equal(t, tc.wantPin, got.Storage.Luks[0].Clevis.Custom.Pin)
+			}
 		})
 	}
 }
@@ -565,6 +746,37 @@ func TestDefaultHandler(t *testing.T) {
 			scenario.checkResponse(t, resp)
 		})
 	}
+}
+
+func TestAPIServerNodeFailureRoute(t *testing.T) {
+	apiHandler := NewServerAPIHandler(&mockServer{
+		GetConfigFn: func(poolRequest) (*runtime.RawExtension, error) {
+			return &runtime.RawExtension{Raw: helpers.MarshalOrDie(ctrlcommon.NewIgnConfig())}, nil
+		},
+	})
+
+	body := `{"pool":"worker","nodeID":"node-1","stage":"firstboot-update"}`
+
+	t.Run("registered when a failure handler is supplied", func(t *testing.T) {
+		srv := NewAPIServer(apiHandler, NewNodeFailureHandler(&mockFailureReporter{}), 0, false, "", "", nil)
+
+		w := httptest.NewRecorder()
+		srv.handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "http://testrequest/v1/node-failure", strings.NewReader(body)))
+
+		assert.Equal(t, http.StatusAccepted, w.Code)
+	})
+
+	t.Run("unregistered without one", func(t *testing.T) {
+		// Callers pass nil when --mcs-url is unset, so the route must not exist.
+		// The request falls through to defaultHandler, which answers 405 to a
+		// POST on any unknown path.
+		srv := NewAPIServer(apiHandler, nil, 0, false, "", "", nil)
+
+		w := httptest.NewRecorder()
+		srv.handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "http://testrequest/v1/node-failure", strings.NewReader(body)))
+
+		assert.Equal(t, http.StatusMethodNotAllowed, w.Code)
+	})
 }
 
 func TestAPIServer(t *testing.T) {
@@ -718,7 +930,7 @@ func TestAPIServer(t *testing.T) {
 			ms := &mockServer{
 				GetConfigFn: scenario.serverFunc,
 			}
-			server := NewAPIServer(NewServerAPIHandler(ms), 0, false, "", "", nil)
+			server := NewAPIServer(NewServerAPIHandler(ms), nil, 0, false, "", "", nil)
 			server.handler.ServeHTTP(w, scenario.request)
 
 			resp := w.Result()
@@ -756,7 +968,7 @@ EKTcWGekdmdDPsHloRNtsiCa697B2O9IFA==
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintln(w, "Hello, client")
 		}),
-		ctrlcommon.GetGoTLSConfig("", nil),
+		ctrlcommon.GetGoTLSConfig("", nil, nil),
 	)
 
 	// Configure the TLS testing to allow

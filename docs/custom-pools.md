@@ -27,7 +27,7 @@ ip-10-0-152-59.us-west-1.compute.internal    Ready     worker         37m   v1.1
 
 When we create infra nodes, we apply them to existing worker nodes first. If you want to use the node as a purely infra node, you can remove the worker pool as follows:
 
-```
+```bash
 oc label node ip-10-0-130-218.us-west-1.compute.internal node-role.kubernetes.io/worker-
 ```
 
@@ -172,3 +172,9 @@ Custom pool on a node having master role is not supported. `oc label node` will 
 ## Understanding custom pool updates
 
 A node can be part of at most one pool.  The MCO will roll out updates for pools independently; for example, if there is an OS update or other change that affects all pools, normally 1 node from the `master` and `worker` pool would update at the same time.  If you add an `infra` pool for example, then 1 node from that pool will also try to roll out concurrently with the `master` and `worker`.
+
+## Non-Linux nodes
+
+The MCO manages Linux nodes only. A node whose `kubernetes.io/os` label has another value, such as `windows` or `aix`, belongs to no pool, whatever its role labels are, because the machine-config-daemon DaemonSet does not run there. Such nodes need an operator of their own; for AIX nodes that is the [AIX Machine Config Operator](https://github.com/reuna-labs-oss/aix-machine-config-operator).
+
+The `aix-port` branch of this fork is an alternative to that operator: it runs the machine-config-daemon itself on AIX nodes, in a pool of this MCO. The two cannot be combined, because with this exclusion the daemon on an AIX node would never get a config.

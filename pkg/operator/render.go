@@ -45,13 +45,19 @@ type renderConfig struct {
 	ControllerConfig       mcfgv1.ControllerConfigSpec
 	KubeAPIServerServingCA string
 	APIServerURL           string
+	MCSURL                 string
 	Images                 *ctrlcommon.RenderConfigImages
 	Infra                  configv1.Infrastructure
 	Constants              map[string]string
 	PointerConfig          string
 	TLSMinVersion          string
 	TLSCipherSuites        []string
+	TLSGroups              []string
 	LogLevel               string
+	// BGPVIPPeersFileJSON is the bootstrap node's frr-peers.json content: the
+	// BGP VIP peers with their passwordSecret references resolved. Bootstrap
+	// only; it is never rendered into the ControllerConfig.
+	BGPVIPPeersFileJSON string
 }
 
 type assetRenderer struct {
