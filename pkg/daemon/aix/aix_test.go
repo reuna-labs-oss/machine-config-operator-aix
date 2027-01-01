@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -184,6 +185,26 @@ func TestSRCReloadInoperative(t *testing.T) {
 	assert.Error(t, testSRC(r).Reload(context.Background(), "sshd"))
 }
 
+func TestSRCStartNoticesACrash(t *testing.T) {
+	active := lssrcHeader + " kubelet kubernetes 42 active\n"
+	for what, after := range map[string]string{
+		"gone":      lssrcHeader + " kubelet kubernetes inoperative\n",
+		"respawned": lssrcHeader + " kubelet kubernetes 43 active\n",
+	} {
+		t.Run(what, func(t *testing.T) {
+			r := newFakeRunner().
+				on("/usr/bin/lssrc -s kubelet", lssrcHeader+" kubelet kubernetes inoperative\n", nil).
+				on("/usr/bin/lssrc -s kubelet", active, nil).
+				on("/usr/bin/lssrc -s kubelet", active, nil).
+				on("/usr/bin/lssrc -s kubelet", after, nil).
+				on("/usr/bin/startsrc -s kubelet", "0513-059 The kubelet Subsystem has been started. Subsystem PID is 42.\n", nil)
+			s := testSRC(r)
+			s.SettleTime = 5 * time.Millisecond
+			assert.ErrorContains(t, s.Start(context.Background(), "kubelet"), "exited right after")
+		})
+	}
+}
+
 func TestValidateSubsystemName(t *testing.T) {
 	assert.NoError(t, ValidateSubsystemName("containerd"))
 	assert.NoError(t, ValidateSubsystemName("rpc.mountd"))
@@ -305,9 +326,14 @@ func TestPasswords(t *testing.T) {
 	assert.Contains(t, err.Error(), "Linux crypt(3)")
 	assert.Error(t, ValidatePasswordHash("plaintext!"))
 
-	hash, ok := ParseLssecPassword([]byte("core password="+good+"\n"), "core")
+	file := []byte("* comment\nroot:\n\tpassword = ab01FAX.bQRSU\n\tflags = \n\ncore:\n\tpassword = " + good + "\n\tlastupdate = 1767250000\n\nguest:\n\tflags = \n")
+	hash, ok := ParsePasswordStanza(file, "core")
 	assert.True(t, ok)
 	assert.Equal(t, good, hash)
+	for _, user := range []string{"guest", "nobody"} {
+		_, ok = ParsePasswordStanza(file, user)
+		assert.False(t, ok, user)
+	}
 
 	r := newFakeRunner().on("/usr/bin/chpasswd -e -c", "", nil)
 	require.NoError(t, SetPasswordHash(context.Background(), r, "core", good))
@@ -315,11 +341,6 @@ func TestPasswords(t *testing.T) {
 
 	assert.Error(t, SetPasswordHash(context.Background(), newFakeRunner(), "core", "$6$x$y"))
 	assert.Error(t, SetPasswordHash(context.Background(), newFakeRunner(), "co:re", good))
-
-	r = newFakeRunner().on("/usr/bin/lssec -f /etc/security/passwd -s core -a password", "core password="+good+"\n", nil)
-	assert.Equal(t, good, GetPasswordHash(context.Background(), r, "core"))
-	r = newFakeRunner().on("/usr/bin/lssec -f /etc/security/passwd -s core -a password", "3004-687 User \"core\" does not exist.\n", errExit)
-	assert.Equal(t, "", GetPasswordHash(context.Background(), r, "core"))
 }
 
 func TestValidateMachineConfig(t *testing.T) {
@@ -425,4 +446,45 @@ func TestSyncCATrust(t *testing.T) {
 	// A missing anchors directory just clears the managed files.
 	_, err = SyncCATrust(filepath.Join(t.TempDir(), "absent"), certs)
 	require.NoError(t, err)
+}
+
+func TestRebootScript(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "reboot.log")
+	shutdown := filepath.Join(dir, "shutdown")
+	run := func(body string) (string, error) {
+		require.NoError(t, os.WriteFile(shutdown, []byte("#!/bin/sh\n"+body+"\n"), 0o755))
+		out, err := exec.Command("/usr/bin/env", "sh", "-c", RebootScript(shutdown, logFile, 2)).CombinedOutput()
+		return string(out), err
+	}
+
+	out, err := run(`echo "$1: not permitted"; exit 3`)
+	require.Error(t, err)
+	assert.Contains(t, out, "-Fr: not permitted")
+	assert.Contains(t, out, "exit status 3")
+
+	_, err = run("exit 0")
+	assert.NoError(t, err)
+
+	// One that is still at work is not waited for.
+	start := time.Now()
+	_, err = run("exec sleep 20 >/dev/null 2>&1 </dev/null")
+	assert.NoError(t, err)
+	assert.Less(t, time.Since(start), 15*time.Second)
+}
+
+func TestValidateUsers(t *testing.T) {
+	known := func(string) (*user.User, error) { return &user.User{}, nil }
+	unknown := func(name string) (*user.User, error) { return nil, user.UnknownUserError(name) }
+	group := func(string) (*user.Group, error) { return &user.Group{}, nil }
+	noGroup := func(name string) (*user.Group, error) { return nil, user.UnknownGroupError(name) }
+
+	ign := &ign3types.Config{}
+	ign.Passwd.Users = []ign3types.PasswdUser{{Name: "core"}}
+	assert.NoError(t, ValidateUsers(ign, "core", "core", unknown, noGroup), "nothing to set for the user")
+
+	ign.Passwd.Users[0].SSHAuthorizedKeys = []ign3types.SSHAuthorizedKey{"ssh-ed25519 AAAA"}
+	assert.NoError(t, ValidateUsers(ign, "core", "core", known, group))
+	assert.ErrorContains(t, ValidateUsers(ign, "core", "core", unknown, group), "mkuser pgrp=core home=/home/core core")
+	assert.ErrorContains(t, ValidateUsers(ign, "core", "core", known, noGroup), "mkgroup core")
 }

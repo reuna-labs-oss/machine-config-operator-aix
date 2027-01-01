@@ -65,6 +65,29 @@ func bootID(ctx context.Context, r Runner, now time.Time) (string, error) {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16]), nil
 }
 
+// RebootLog holds the output of the last shutdown command.
+const RebootLog = "/var/log/machine-config-daemon-reboot.log"
+
+// RebootScript returns a shell script that runs shutdown -Fr detached, so that
+// it survives the daemon it stops, and watches it for wait seconds. If shutdown
+// fails in that time, the script prints its output and fails too; output and
+// status also go to logFile.
+func RebootScript(shutdown, logFile string, wait int) string {
+	return fmt.Sprintf(`%[1]s sh -c '%[2]s -Fr; rc=$?; echo "%[2]s -Fr: exit status $rc"; exit $rc' >%[3]s 2>&1 &
+pid=$!
+i=0
+while [ $i -lt %[4]d ]; do
+	if ! kill -0 $pid 2>/dev/null; then
+		wait $pid && exit 0
+		cat %[3]s >&2
+		exit 1
+	fi
+	sleep 1
+	i=$((i + 1))
+done
+`, CmdNohup, shutdown, logFile, wait)
+}
+
 // OSLevel is the parsed output of `oslevel -s`, e.g. 7300-02-01-2346.
 type OSLevel struct {
 	Raw        string

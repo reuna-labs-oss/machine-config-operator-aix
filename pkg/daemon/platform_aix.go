@@ -11,8 +11,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	ign3types "github.com/coreos/ignition/v2/config/v3_6/types"
@@ -31,6 +33,9 @@ const (
 
 	// aixCommandTimeout bounds a single SRC operation (stop, start, refresh).
 	aixCommandTimeout = 5 * time.Minute
+
+	// rebootFailureWait is for how many seconds a failing shutdown is noticed.
+	rebootFailureWait = 30
 )
 
 var (
@@ -45,11 +50,15 @@ func aixContext() (context.Context, context.CancelFunc) {
 // rebootCommand reboots the node with shutdown -Fr. Like systemd-run on Linux,
 // the shutdown runs detached so that reboot() returns and the daemon can wait
 // to be stopped by the shutdown sequence (/etc/rc.shutdown stops SRC
-// subsystems, including the kubelet and this daemon). There is no ostree
-// finalization to order against on AIX.
+// subsystems, including the kubelet and this daemon). It only waits long enough
+// to report a shutdown that fails. There is no ostree finalization to order
+// against on AIX.
 func rebootCommand(rationale string, _ bool) *exec.Cmd {
 	klog.Infof("Rebooting AIX node: %s", rationale)
-	return exec.Command("/usr/bin/sh", "-c", aix.CmdNohup+" "+aix.CmdShutdown+" -Fr >/dev/null 2>&1 &")
+	cmd := exec.Command("/usr/bin/sh", "-c", aix.RebootScript(aix.CmdShutdown, aix.RebootLog, rebootFailureWait))
+	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	return cmd
 }
 
 // getBootID derives a boot identifier from the system boot record.
@@ -140,9 +149,7 @@ func mkdirAsCoreUser(dir string) error {
 }
 
 func getUserPasswordHash(user string) (string, error) {
-	ctx, cancel := aixContext()
-	defer cancel()
-	return aix.GetPasswordHash(ctx, aixRunner, user), nil
+	return aix.GetPasswordHash(user), nil
 }
 
 func setUserPasswordHash(user, hash string) error {
@@ -220,7 +227,10 @@ func validateMachineConfigForHost(mc *mcfgv1.MachineConfig) error {
 	if err != nil {
 		return fmt.Errorf("parsing Ignition config of %s: %w", mc.Name, err)
 	}
-	return aix.ValidateMachineConfig(mc, &ign)
+	if err := aix.ValidateMachineConfig(mc, &ign); err != nil {
+		return err
+	}
+	return aix.ValidateUsers(&ign, constants.CoreUserName, constants.CoreGroupName, user.Lookup, user.LookupGroup)
 }
 
 // validateIgnitionForHost applies the AIX checks to a bare Ignition config

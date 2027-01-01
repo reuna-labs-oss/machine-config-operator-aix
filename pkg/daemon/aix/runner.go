@@ -33,7 +33,6 @@ const (
 	CmdOslevel  = "/usr/bin/oslevel"
 	CmdLslpp    = "/usr/bin/lslpp"
 	CmdRpm      = "/usr/bin/rpm"
-	CmdLssec    = "/usr/bin/lssec"
 	CmdChpasswd = "/usr/bin/chpasswd"
 	CmdLogger   = "/usr/bin/logger"
 	CmdErrpt    = "/usr/bin/errpt"
