@@ -10,10 +10,12 @@ AIX kubelet port will follow.
 Only the daemon is ported. The operator, controllers and machine-config-server
 keep running on the Linux control plane unchanged.
 
-> **Status:** the daemon cross-compiles for `aix/ppc64` and the AIX host layer
-> is unit-tested on Linux against recorded AIX command output. It has not yet
-> been run on AIX hardware or LPARs. The first runs should use the test modes
-> described below.
+> **Status:** parts of the daemon have run on AIX 7.2 TL4 in an emulator:
+> `--once-from` with a local MachineConfig and `--skip-reboot`, the first start
+> against a fake API server, and `install-mcd.sh` with a stand-in for the daemon.
+> It has never run against a real cluster, has never rebooted a node, and has
+> not been on real hardware. The first runs should use the test modes described
+> below.
 
 ## How the daemon runs on an AIX node
 
@@ -36,6 +38,14 @@ subsystem**, alongside containerd and (later) the kubelet:
 | Logs | pod logs / journal | `/var/log/machine-config-daemon.log` and syslog (`logger -t machine-config-daemon`) |
 | Metrics | `127.0.0.1:8797` behind kube-rbac-proxy | `127.0.0.1:8797` (local only) |
 
+This design needs an MCO that treats AIX nodes like its other nodes. It cannot
+be combined with the `non-linux-node-exclusion` branch of this repository (or
+`refresh-non-linux-node-exclusion-2026-12`, which updates it): that makes the
+controllers skip every non-Linux node, so the daemon on AIX would wait forever
+for a config. That branch is for clusters in which the separate
+[AIX Machine Config Operator](https://github.com/reuna-labs-oss/aix-machine-config-operator)
+manages the AIX nodes. Use one of the two in a cluster, not both.
+
 The MCD DaemonSet already has `nodeSelector: kubernetes.io/os: linux`, and an
 AIX kubelet reports `kubernetes.io/os=aix`, so the DaemonSet never schedules
 onto AIX nodes. No manifest changes are needed.
@@ -57,19 +67,31 @@ names:
 | MachineConfig content | AIX behaviour |
 |---|---|
 | `storage.files` | Written atomically with owner and mode. Package-owned files get a `.orig` backup. Ownership is checked with `lslpp -w`, plus `rpm -qf` when the AIX Toolbox is installed. |
+| `passwd.users[core]` | Needs the user and the group `core` on the node. AIX has neither; `install-mcd.sh` creates them (`mkgroup core; mkuser pgrp=core home=/home/core core`), without a valid password. If one is missing, the node goes Degraded with those commands in the message. |
 | `passwd.users[core].sshAuthorizedKeys` | Written to `/home/core/.ssh/authorized_keys`; AIX OpenSSH has no `authorized_keys.d`. |
 | `passwd.users[core].passwordHash` | Set with `chpasswd -e -c`. The hash must be an AIX format: `{ssha512}`, `{ssha256}`, `{ssha1}`, `{smd5}` or DES crypt. Linux `$6$` hashes are rejected with an explanation, because AIX would store them and silently lock the user out. |
-| Node disruption policy `Restart` / `Reload` | Mapped to SRC through `aix.SubsystemForUnit`:<br>• `foo.service` becomes subsystem `foo`; `crio.service` becomes `containerd`.<br>• Restart is `stopsrc` (escalating to `stopsrc -f`), then `startsrc`, waiting on `lssrc` at each step.<br>• Reload is `refresh -s`, falling back to `SIGHUP` for signal-only subsystems.<br>• containerd and kubelet cannot reload, so a reload restarts them.<br>• Targets, sockets, timers and mounts are rejected. |
+| Node disruption policy `Restart` / `Reload` | Mapped to SRC through `aix.SubsystemForUnit`:<br>• `foo.service` becomes subsystem `foo`; `crio.service` becomes `containerd`.<br>• Restart is `stopsrc` (escalating to `stopsrc -f`), then `startsrc`, waiting on `lssrc` at each step. The service must then stay up for 10 seconds, or the node goes Degraded.<br>• Reload is `refresh -s`, falling back to `SIGHUP` for signal-only subsystems.<br>• containerd and kubelet cannot reload, so a reload restarts them.<br>• Targets, sockets, timers and mounts are rejected. |
 | Node disruption policy `DaemonReload` | No-op: SRC reads definitions from the ODM on every command. |
-| Reboot | `nohup shutdown -Fr` runs detached, as `systemd-run` does on Linux. `/etc/rc.shutdown` stops the SRC subsystems. |
+| Reboot | `nohup shutdown -Fr` runs detached, as `systemd-run` does on Linux. `/etc/rc.shutdown` stops the SRC subsystems. Its output goes to `/var/log/machine-config-daemon-reboot.log`. If it fails within 30 seconds, the output is also in the daemon's log and the node goes Degraded. |
 | `update-ca-trust` (CA bundle changes) | PEM anchors from `/etc/pki/ca-trust/source/anchors` are mirrored into `/var/ssl/certs` as `mco-anchor-*.pem`. This is the directory Go's `crypto/x509` reads on AIX, so containerd-aix, the kubelet and the MCD trust them. Only `mco-anchor-*` files are ever removed. |
-| `osImageURL` | Ignored. The render controller stamps the RHCOS image on every rendered config, so a cluster upgrade does not reboot AIX nodes. |
+| `osImageURL` | **Ignored**, see [Cluster upgrades](#cluster-upgrades). |
 | `kernelArguments`, `extensions`, `kernelType` (non-default), `fips: true`, `systemd.units`, on-cluster layering images | **Rejected.** The node goes Degraded with one error listing everything to remove from the pool. |
 
 Removed users are deconfigured by locking their password (`*`). On Linux the MCD
 clears the hash, which on AIX would allow login without a password.
 
-Other host mechanics:
+### Cluster upgrades
+
+The render controller stamps the RHCOS image on every rendered config, and AIX
+nodes ignore it. So a cluster upgrade updates the files of an AIX node, but
+neither AIX itself nor the kubelet, containerd-aix and this daemon. The node and
+its pool are then reported as `Updated` although those still have their old
+versions. When a config with a new `osImageURL` arrives, the daemon says so in
+its log, in syslog and in an `OSUpdateIgnored` warning event of the node. Update
+AIX and the binaries by hand, before the kubelet is older than the version skew
+policy of Kubernetes allows.
+
+### Other host mechanics
 
 - **Boot ID:** AIX has no `/proc/sys/kernel/random/boot_id`. The daemon derives
   a stable ID from the `who -b` boot record. It must equal the boot ID that the
@@ -90,7 +112,7 @@ Other host mechanics:
 
 ```sh
 oc apply -f docs/aix/machineconfigpool.yaml
-oc label node <aix-node> node-role.kubernetes.io/aix=
+oc label node <aix-node> node-role.kubernetes.io/aix=    # as soon as the kubelet has registered it
 ```
 
 AIX nodes must **not** carry `node-role.kubernetes.io/worker`. Otherwise they
@@ -104,17 +126,42 @@ AIX-specific content in MachineConfigs labelled
 ```sh
 make machine-config-daemon-aix        # -> _output/aix/ppc64/machine-config-daemon (XCOFF64)
 hack/aix/mcd-kubeconfig.sh > mcd.kubeconfig    # cluster-admin oc; long-lived SA token
+oc get mcp aix -o jsonpath='{.spec.configuration.name}{"\n"}'    # rendered-aix-..., the initial config
 ```
 
-Copy both files to the node, then as root on AIX:
+Install the kubelet on the node first. The daemon writes to its Node object with
+the kubelet's credentials, `/var/lib/kubelet/kubeconfig`. Copy the two files and
+`hack/aix/install-mcd.sh` to the node, then as root on AIX:
 
 ```sh
-./install-mcd.sh -b ./machine-config-daemon -k ./mcd.kubeconfig
+./install-mcd.sh -b ./machine-config-daemon -k ./mcd.kubeconfig -c rendered-aix-...
 lssrc -s mcd
 tail -f /var/log/machine-config-daemon.log
 ```
 
-`install-mcd.sh -u` removes the subsystem and its inittab entry.
+`install-mcd.sh -u` removes the subsystem and its inittab entry. Running the
+script again updates the binary; leave out `-c` then.
+
+### First start
+
+The daemon has to know which config a node starts from. On RHCOS, Ignition gets
+the initial config from the machine-config-server and writes all its files,
+among them `/etc/machine-config-daemon/node-annotations.json` with its name. The
+daemon only checks them. On AIX nothing does this, so:
+
+- `install-mcd.sh -c` writes `node-annotations.json`.
+- On its first start the daemon applies that config, as an update from an empty
+  one. Normally this drains and reboots the node. Until then its state is
+  `Working`, not `Done`. If it fails, the node goes Degraded and the daemon
+  tries again.
+- After that it works as on RHCOS: it checks the files and sets the node to
+  `Done`.
+
+If the name is missing or is no config of the cluster, the daemon says so in its
+log and waits; run `install-mcd.sh` again with the right `-c`. If you gave the
+name of an existing config of another pool, also remove the annotation that the
+daemon has set by then:
+`oc annotate node <aix-node> machineconfiguration.openshift.io/currentConfig-`.
 
 The daemon tightens the mode of the kubelet's `/etc/kubernetes/kubeconfig` on
 every update. On RHCOS a missing file is an error. On AIX it is skipped, so the
@@ -126,7 +173,7 @@ daemon can run before the kubelet port is installed.
 directly against the node, with no API server involved:
 
 ```sh
-machine-config-daemon start --once-from=/tmp/50-aix-ssh-banner.yaml --skip-reboot --v=4
+machine-config-daemon start --node-name=$(hostname) --once-from=/tmp/50-aix-ssh-banner.yaml --skip-reboot --v=4
 ```
 
 `--once-from` also takes an Ignition JSON file, or an Ignition config served
@@ -135,12 +182,17 @@ needs cluster access. A local MachineConfig goes through the full update path:
 validation, file writing, SSH keys, passwords and the post-config action. A
 bare Ignition file only writes files, after the same validation.
 
+The daemon records that config in `/etc/machine-config-daemon/currentconfig`.
+Delete the file before you install the daemon on that node with `-c`.
+
 **2. Cluster-attached, no kubelet.** Create a `Node` object by hand, labelled
-`node-role.kubernetes.io/aix` and `kubernetes.io/os=aix`. Then install with
+`node-role.kubernetes.io/aix` and `kubernetes.io/os=aix`. Put a kubeconfig that
+may update this Node at `/var/lib/kubelet/kubeconfig`; the daemon does not start
+without it, and its own service account may only read nodes. Then install with
 the kubelet health check off:
 
 ```sh
-./install-mcd.sh -b ./machine-config-daemon -k ./mcd.kubeconfig -n <node> -- --kubelet-healthz-enabled=false
+./install-mcd.sh -b ./machine-config-daemon -k ./mcd.kubeconfig -c rendered-aix-... -n <node> -- --kubelet-healthz-enabled=false
 ```
 
 The daemon then reads desired configs from the pool and writes node
@@ -179,9 +231,8 @@ without the extra flags.
   unsupported content is reported by the node (Degraded) rather than rejected
   at render time. A pool-level OS marker would let it reject such content
   before rollout.
-- **Bootstrap.** Joining an AIX node, including first-boot config from the
-  machine-config-server, belongs to the kubelet port. `--once-from <MCS URL>`
-  is the likely building block.
+- **Bootstrap.** The initial config is named by hand (see
+  [First start](#first-start)) instead of served by the machine-config-server.
 - **OS updates.** There is no AIX equivalent of `osImageURL` yet. A natural
   mapping is a TL/SP level applied with `suma`/`install_all_updates` plus a
   reboot.
