@@ -2138,6 +2138,12 @@ func (dn *Daemon) checkStateOnFirstRun() error {
 		return fmt.Errorf("failed to remove rollback: %w", err)
 	}
 
+	if !hostProvisionedByIgnition {
+		if applied, err := dn.applyInitialConfig(state); applied || err != nil {
+			return err
+		}
+	}
+
 	// Bootstrapping state is when we have the node annotations file
 	if state.bootstrapping {
 		// During bootstrap, prefer the image from node annotations (if set) over the MC from cluster lister
@@ -2253,6 +2259,30 @@ func (dn *Daemon) checkStateOnFirstRun() error {
 	// Kick off an update.
 	err = dn.triggerUpdate(state.currentConfig, state.desiredConfig, state.currentImage, state.desiredImage)
 	return err
+}
+
+// applyInitialConfig brings a host that Ignition did not provision into the
+// config named in its annotations, as an update from an empty one. Like any
+// other update this ends with the node in state Done or with a reboot; if it
+// fails, the next sync tries it again. It does nothing and returns false if the
+// on-disk config says that a config has been applied already.
+func (dn *Daemon) applyInitialConfig(state *stateAndConfigs) (bool, error) {
+	empty := canonicalizeEmptyMC(nil)
+	odc, err := dn.getCurrentConfigOnDisk()
+	if err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	// A rollback of a failed first update leaves the empty config on disk.
+	if odc != nil && odc.currentConfig.GetName() != empty.GetName() {
+		return false, nil
+	}
+	if state.bootstrapping {
+		if err := os.Rename(constants.InitialNodeAnnotationsFilePath, constants.InitialNodeAnnotationsBakPath); err != nil {
+			return false, fmt.Errorf("renaming initial node annotation file: %w", err)
+		}
+	}
+	logSystem("No config has been applied to this host yet; applying %s", state.currentConfig.GetName())
+	return true, dn.triggerUpdate(empty, state.currentConfig, "", "")
 }
 
 func (dn *Daemon) isInDesiredConfig(state *stateAndConfigs) bool {

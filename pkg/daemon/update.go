@@ -916,6 +916,7 @@ func (dn *Daemon) update(oldConfig, newConfig *mcfgv1.MachineConfig, skipCertifi
 	if err != nil {
 		return fmt.Errorf("could not calculate config diff: %w", err)
 	}
+	dn.reportIgnoredOSUpdate(oldConfig, newConfig)
 
 	if mcDiff.oclEnabled {
 		// Check if any OCL-specific changes are present

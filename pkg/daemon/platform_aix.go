@@ -22,6 +22,7 @@ import (
 	ctrlcommon "github.com/openshift/machine-config-operator/pkg/controller/common"
 	"github.com/openshift/machine-config-operator/pkg/daemon/aix"
 	"github.com/openshift/machine-config-operator/pkg/daemon/constants"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 )
 
@@ -30,6 +31,11 @@ const (
 	hostSSHKeyPath = constants.CoreUserSSHPath + "/authorized_keys"
 	// Removed users are locked rather than given an empty (passwordless) entry.
 	deconfiguredPasswordHash = aix.LockedPassword
+	// There is no Ignition: the daemon itself applies the initial config.
+	hostProvisionedByIgnition = false
+	// initialConfigHint ends the error messages about a missing initial config.
+	initialConfigHint = "; run install-mcd.sh with -c RENDERED_CONFIG, the name that" +
+		" \"oc get mcp POOL -o jsonpath={.spec.configuration.name}\" prints for the pool of the node (see docs/aix.md)"
 
 	// aixCommandTimeout bounds a single SRC operation (stop, start, refresh).
 	aixCommandTimeout = 5 * time.Minute
@@ -257,4 +263,15 @@ func adjustDiffForHost(diff *machineConfigDiff) {
 	diff.extensions = false
 	diff.oclEnabled = false
 	diff.revertFromOCL = false
+}
+
+// reportIgnoredOSUpdate makes it visible that the node gets the files of
+// newConfig but not its OS image: it will count as updated with its old OS.
+func (dn *Daemon) reportIgnoredOSUpdate(oldConfig, newConfig *mcfgv1.MachineConfig) {
+	if newConfig.Spec.OSImageURL == "" || oldConfig.Spec.OSImageURL == newConfig.Spec.OSImageURL {
+		return
+	}
+	msg := fmt.Sprintf("The AIX level of this node is not managed by the cluster: config %s has a new osImageURL, which is ignored; update AIX and the node binaries separately", newConfig.GetName())
+	logSystem("%s", msg)
+	dn.maybeEventf(corev1.EventTypeWarning, "OSUpdateIgnored", "%s", msg)
 }
