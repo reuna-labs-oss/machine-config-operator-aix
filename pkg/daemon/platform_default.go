@@ -14,7 +14,7 @@ import (
 	"os/exec"
 	"strings"
 
-	ign3types "github.com/coreos/ignition/v2/config/v3_5/types"
+	ign3types "github.com/coreos/ignition/v2/config/v3_6/types"
 	mcfgv1 "github.com/openshift/api/machineconfiguration/v1"
 	"github.com/openshift/machine-config-operator/pkg/daemon/constants"
 	"k8s.io/klog/v2"
@@ -25,6 +25,11 @@ const (
 	hostSSHKeyPath = constants.RHCOSDefaultSSHKeyPath
 	// deconfiguredPasswordHash is written for users removed from the config.
 	deconfiguredPasswordHash = ""
+	// hostProvisionedByIgnition says that Ignition wrote the files of the
+	// initial config and its node annotations file before the first start.
+	hostProvisionedByIgnition = true
+	// initialConfigHint ends the error messages about a missing initial config.
+	initialConfigHint = ""
 )
 
 // rebootCommand creates a new transient systemd unit to reboot the system.
@@ -181,3 +186,6 @@ const kubeletKubeconfigRequired = true
 
 // adjustDiffForHost lets a host OS drop diff fields it does not act on.
 func adjustDiffForHost(_ *machineConfigDiff) {}
+
+// reportIgnoredOSUpdate tells of OS updates that the host OS does not support.
+func (dn *Daemon) reportIgnoredOSUpdate(_, _ *mcfgv1.MachineConfig) {}

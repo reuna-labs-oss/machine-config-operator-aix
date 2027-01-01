@@ -5,13 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
-	ign3types "github.com/coreos/ignition/v2/config/v3_5/types"
+	ign3types "github.com/coreos/ignition/v2/config/v3_6/types"
 	mcfgv1 "github.com/openshift/api/machineconfiguration/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -183,6 +185,26 @@ func TestSRCReloadInoperative(t *testing.T) {
 	assert.Error(t, testSRC(r).Reload(context.Background(), "sshd"))
 }
 
+func TestSRCStartNoticesACrash(t *testing.T) {
+	active := lssrcHeader + " kubelet kubernetes 42 active\n"
+	for what, after := range map[string]string{
+		"gone":      lssrcHeader + " kubelet kubernetes inoperative\n",
+		"respawned": lssrcHeader + " kubelet kubernetes 43 active\n",
+	} {
+		t.Run(what, func(t *testing.T) {
+			r := newFakeRunner().
+				on("/usr/bin/lssrc -s kubelet", lssrcHeader+" kubelet kubernetes inoperative\n", nil).
+				on("/usr/bin/lssrc -s kubelet", active, nil).
+				on("/usr/bin/lssrc -s kubelet", active, nil).
+				on("/usr/bin/lssrc -s kubelet", after, nil).
+				on("/usr/bin/startsrc -s kubelet", "0513-059 The kubelet Subsystem has been started. Subsystem PID is 42.\n", nil)
+			s := testSRC(r)
+			s.SettleTime = 5 * time.Millisecond
+			assert.ErrorContains(t, s.Start(context.Background(), "kubelet"), "exited right after")
+		})
+	}
+}
+
 func TestValidateSubsystemName(t *testing.T) {
 	assert.NoError(t, ValidateSubsystemName("containerd"))
 	assert.NoError(t, ValidateSubsystemName("rpc.mountd"))
@@ -211,23 +233,26 @@ func TestSubsystemForUnit(t *testing.T) {
 }
 
 func TestBootID(t *testing.T) {
-	r := newFakeRunner().on("/usr/bin/who -b", "   .        system boot  Nov 03 10:21    \n", nil)
-	id1, err := BootID(context.Background(), r)
-	require.NoError(t, err)
-	assert.Regexp(t, `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`, id1)
+	now := time.Date(2026, time.December, 31, 12, 0, 0, 0, time.UTC)
+	id := func(out string, now time.Time) string {
+		t.Helper()
+		id, err := bootID(context.Background(), newFakeRunner().on("/usr/bin/env TZ=UTC0 /usr/bin/who -b", out, nil), now)
+		require.NoError(t, err)
+		return id
+	}
 
-	r2 := newFakeRunner().on("/usr/bin/who -b", "   .        system boot Nov 03 10:21\n", nil)
-	id2, err := BootID(context.Background(), r2)
-	require.NoError(t, err)
-	assert.Equal(t, id1, id2, "whitespace must not change the boot ID")
+	// The AIX kubelet's TestBootIDFromTime checks the same time and ID. If they
+	// differ, the daemon waits forever for the kubelet to report a reboot.
+	const want = "6b9cb01f-e58f-aae9-191c-b096e91491d6"
+	assert.Equal(t, want, id("   .        system boot  Nov 04 07:12    \n", now))
+	assert.Equal(t, want, id("   .        system boot Nov 4 07:12\n", now), "whitespace must not change the boot ID")
+	assert.Equal(t, want, id("   .        system boot  Nov 04 07:12\n", now.AddDate(0, 0, 10)), "a new year must not change the boot ID")
+	assert.NotEqual(t, want, id("   .        system boot  Nov 04 08:02\n", now))
 
-	r3 := newFakeRunner().on("/usr/bin/who -b", "   .        system boot  Nov 03 11:02\n", nil)
-	id3, err := BootID(context.Background(), r3)
-	require.NoError(t, err)
-	assert.NotEqual(t, id1, id3)
-
-	_, err = BootID(context.Background(), newFakeRunner().on("/usr/bin/who -b", "\n", nil))
-	assert.Error(t, err)
+	for _, out := range []string{"\n", "   .        system boot  Xyz 04 07:12\n"} {
+		_, err := BootID(context.Background(), newFakeRunner().on("/usr/bin/env TZ=UTC0 /usr/bin/who -b", out, nil))
+		assert.Error(t, err, out)
+	}
 }
 
 func TestParseOSLevel(t *testing.T) {
@@ -243,6 +268,13 @@ func TestParseOSLevel(t *testing.T) {
 
 	_, err = ParseOSLevel([]byte("7.3.0.0"))
 	assert.Error(t, err)
+
+	// As printed by AIX 7.2 with a damaged RPM database.
+	lvl, err = ParseOSLevel([]byte("error: db4 error(22) from dbenv->open: Invalid argument\n" +
+		"error: cannot open Packages database in /opt/freeware/packages\n7200-04-02-2027\n"))
+	require.NoError(t, err)
+	assert.Equal(t, "7200-04-02-2027", lvl.Raw)
+	assert.Equal(t, "7.2", lvl.Version)
 }
 
 func TestIsFileOwnedByPackage(t *testing.T) {
@@ -267,6 +299,18 @@ func TestIsFileOwnedByPackage(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, ok)
 
+	// AIX 7.2 prints nothing and exits with status 1.
+	exit1 := &CommandError{Name: CmdLslpp, Err: exec.Command("/bin/sh", "-c", "exit 1").Run()}
+	r = newFakeRunner().on("/usr/bin/lslpp -w /etc/new", "", exit1)
+	ok, err = IsFileOwnedByPackage(context.Background(), r, "/etc/new", false)
+	require.NoError(t, err)
+	assert.False(t, ok)
+
+	// No output because the command could not run at all is still an error.
+	r = newFakeRunner().on("/usr/bin/lslpp -w /etc/x", "", exec.ErrNotFound)
+	_, err = IsFileOwnedByPackage(context.Background(), r, "/etc/x", false)
+	assert.Error(t, err)
+
 	r = newFakeRunner().on("/usr/bin/lslpp -w /etc/x", "odd failure", errExit)
 	_, err = IsFileOwnedByPackage(context.Background(), r, "/etc/x", false)
 	assert.Error(t, err)
@@ -282,9 +326,14 @@ func TestPasswords(t *testing.T) {
 	assert.Contains(t, err.Error(), "Linux crypt(3)")
 	assert.Error(t, ValidatePasswordHash("plaintext!"))
 
-	hash, ok := ParseLssecPassword([]byte("core password="+good+"\n"), "core")
+	file := []byte("* comment\nroot:\n\tpassword = ab01FAX.bQRSU\n\tflags = \n\ncore:\n\tpassword = " + good + "\n\tlastupdate = 1767250000\n\nguest:\n\tflags = \n")
+	hash, ok := ParsePasswordStanza(file, "core")
 	assert.True(t, ok)
 	assert.Equal(t, good, hash)
+	for _, user := range []string{"guest", "nobody"} {
+		_, ok = ParsePasswordStanza(file, user)
+		assert.False(t, ok, user)
+	}
 
 	r := newFakeRunner().on("/usr/bin/chpasswd -e -c", "", nil)
 	require.NoError(t, SetPasswordHash(context.Background(), r, "core", good))
@@ -292,11 +341,6 @@ func TestPasswords(t *testing.T) {
 
 	assert.Error(t, SetPasswordHash(context.Background(), newFakeRunner(), "core", "$6$x$y"))
 	assert.Error(t, SetPasswordHash(context.Background(), newFakeRunner(), "co:re", good))
-
-	r = newFakeRunner().on("/usr/bin/lssec -f /etc/security/passwd -s core -a password", "core password="+good+"\n", nil)
-	assert.Equal(t, good, GetPasswordHash(context.Background(), r, "core"))
-	r = newFakeRunner().on("/usr/bin/lssec -f /etc/security/passwd -s core -a password", "3004-687 User \"core\" does not exist.\n", errExit)
-	assert.Equal(t, "", GetPasswordHash(context.Background(), r, "core"))
 }
 
 func TestValidateMachineConfig(t *testing.T) {
@@ -402,4 +446,45 @@ func TestSyncCATrust(t *testing.T) {
 	// A missing anchors directory just clears the managed files.
 	_, err = SyncCATrust(filepath.Join(t.TempDir(), "absent"), certs)
 	require.NoError(t, err)
+}
+
+func TestRebootScript(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "reboot.log")
+	shutdown := filepath.Join(dir, "shutdown")
+	run := func(body string) (string, error) {
+		require.NoError(t, os.WriteFile(shutdown, []byte("#!/bin/sh\n"+body+"\n"), 0o755))
+		out, err := exec.Command("/usr/bin/env", "sh", "-c", RebootScript(shutdown, logFile, 2)).CombinedOutput()
+		return string(out), err
+	}
+
+	out, err := run(`echo "$1: not permitted"; exit 3`)
+	require.Error(t, err)
+	assert.Contains(t, out, "-Fr: not permitted")
+	assert.Contains(t, out, "exit status 3")
+
+	_, err = run("exit 0")
+	assert.NoError(t, err)
+
+	// One that is still at work is not waited for.
+	start := time.Now()
+	_, err = run("exec sleep 20 >/dev/null 2>&1 </dev/null")
+	assert.NoError(t, err)
+	assert.Less(t, time.Since(start), 15*time.Second)
+}
+
+func TestValidateUsers(t *testing.T) {
+	known := func(string) (*user.User, error) { return &user.User{}, nil }
+	unknown := func(name string) (*user.User, error) { return nil, user.UnknownUserError(name) }
+	group := func(string) (*user.Group, error) { return &user.Group{}, nil }
+	noGroup := func(name string) (*user.Group, error) { return nil, user.UnknownGroupError(name) }
+
+	ign := &ign3types.Config{}
+	ign.Passwd.Users = []ign3types.PasswdUser{{Name: "core"}}
+	assert.NoError(t, ValidateUsers(ign, "core", "core", unknown, noGroup), "nothing to set for the user")
+
+	ign.Passwd.Users[0].SSHAuthorizedKeys = []ign3types.SSHAuthorizedKey{"ssh-ed25519 AAAA"}
+	assert.NoError(t, ValidateUsers(ign, "core", "core", known, group))
+	assert.ErrorContains(t, ValidateUsers(ign, "core", "core", unknown, group), "mkuser pgrp=core home=/home/core core")
+	assert.ErrorContains(t, ValidateUsers(ign, "core", "core", known, noGroup), "mkgroup core")
 }

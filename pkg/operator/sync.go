@@ -9,8 +9,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"net"
-	"net/url"
 	"os"
 	"reflect"
 	"strconv"
@@ -24,6 +22,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -43,6 +42,7 @@ import (
 	"github.com/openshift/api/annotations"
 	configv1 "github.com/openshift/api/config/v1"
 	mcfgv1 "github.com/openshift/api/machineconfiguration/v1"
+	mcfgv1alpha1 "github.com/openshift/api/machineconfiguration/v1alpha1"
 	opv1 "github.com/openshift/api/operator/v1"
 
 	features "github.com/openshift/api/features"
@@ -113,6 +113,8 @@ const (
 	mccMachineConfigPoolOSImageStreamValidatingAdmissionPolicyBindingPath = "manifests/machineconfigcontroller/machineconfigpool-osimagestream-reference-validatingadmissionpolicybinding.yaml"
 	mccOSImageStreamDeletionGuardValidatingAdmissionPolicyPath            = "manifests/machineconfigcontroller/osimagestream-deletion-guard-validatingadmissionpolicy.yaml"
 	mccOSImageStreamDeletionGuardValidatingAdmissionPolicyBindingPath     = "manifests/machineconfigcontroller/osimagestream-deletion-guard-validatingadmissionpolicybinding.yaml"
+	mccOSImageStreamDowngradeGuardValidatingAdmissionPolicyPath           = "manifests/machineconfigcontroller/osimagestream-defaultstream-downgrade-validatingadmissionpolicy.yaml"
+	mccOSImageStreamDowngradeGuardValidatingAdmissionPolicyBindingPath    = "manifests/machineconfigcontroller/osimagestream-defaultstream-downgrade-validatingadmissionpolicybinding.yaml"
 	mccIRIDeletionGuardValidatingAdmissionPolicyPath                      = "manifests/machineconfigcontroller/internalreleaseimage-deletion-guard-validatingadmissionpolicy.yaml"
 	mccIRIDeletionGuardValidatingAdmissionPolicyBindingPath               = "manifests/machineconfigcontroller/internalreleaseimage-deletion-guard-validatingadmissionpolicybinding.yaml"
 	mccNetworkPolicyDeletionGuardValidatingAdmissionPolicyPath            = "manifests/machineconfigcontroller/networkpolicy-deletion-guard-validatingadmissionpolicy.yaml"
@@ -156,6 +158,9 @@ const (
 	mcsNodeBootstrapperServiceAccountManifestPath = "manifests/machineconfigserver/node-bootstrapper-sa.yaml"
 	mcsNodeBootstrapperTokenManifestPath          = "manifests/machineconfigserver/node-bootstrapper-token.yaml"
 	mcsDaemonsetManifestPath                      = "manifests/machineconfigserver/daemonset.yaml"
+	mcsEventsClusterRoleManifestPath              = "manifests/machineconfigserver/events-clusterrole.yaml"
+	mcsEventsRoleBindingDefaultManifestPath       = "manifests/machineconfigserver/events-rolebinding-default.yaml"
+	mcsEventsRoleBindingTargetManifestPath        = "manifests/machineconfigserver/events-rolebinding-target.yaml"
 
 	// Machine OS puller manifest paths
 	mopRoleBindingManifestPath    = "manifests/machine-os-puller/rolebinding.yaml"
@@ -374,46 +379,258 @@ func (optr *Operator) syncCloudConfig(spec *mcfgv1.ControllerConfigSpec, infra *
 	return nil
 }
 
-// compactBGPVIPPeersJSON validates and compacts the bgp-vip-config payload so
-// it is safe to embed in single-line template contexts.
-func compactBGPVIPPeersJSON(raw string) (string, error) {
-	if raw == "" {
-		return "", nil
-	}
-	var buf bytes.Buffer
-	if err := json.Compact(&buf, []byte(raw)); err != nil {
-		return "", fmt.Errorf("bgp-vip-config config.json is not valid JSON: %w", err)
-	}
-	return buf.String(), nil
+// bgpVIPFlagEnabled is the wire encoding of an enabled boolean knob in the
+// peers payload; disabled knobs are omitted.
+const bgpVIPFlagEnabled = "true"
+
+// bgpVIPPasswordSecretGetTimeout bounds the operator's read of a BGP VIP
+// password Secret, so a stalled API request cannot hold the sync loop.
+const bgpVIPPasswordSecretGetTimeout = 30 * time.Second
+
+// getBGPVIPPasswordSecret is the operator's Secret source for validating the
+// rendered transport: a direct, time-bounded Get. The operator also wires
+// ocSecretLister for openshift-config (it reads the pull secret through it),
+// but a lister read can lag behind a Secret created just before the
+// BGPVIPConfig that references it, failing the render until a later sync; a
+// direct Get sees the new Secret immediately. These reads happen only on
+// BareMetal+BGP syncs.
+//
+// Rotation is handled by the template controller, which watches the
+// openshift-config Secrets and re-renders the peers file when a referenced
+// Secret changes; the transport written here does not change on rotation.
+func (optr *Operator) getBGPVIPPasswordSecret(namespace, name string) (*corev1.Secret, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), bgpVIPPasswordSecretGetTimeout)
+	defer cancel()
+	return optr.kubeClient.CoreV1().Secrets(namespace).Get(ctx, name, metav1.GetOptions{})
 }
 
-// syncBGPVIPPeersJSON populates spec.BGPVIPPeersJSON from the
-// openshift-network-operator/bgp-vip-config ConfigMap when BGP-based VIP
-// management is enabled on a BareMetal platform.
-func (optr *Operator) syncBGPVIPPeersJSON(spec *mcfgv1.ControllerConfigSpec, infra *configv1.Infrastructure) error {
-	if !ctrlcommon.IsBGPVIPManagement(infra) {
-		return nil
+// bgpVIPPeerToJSON maps one typed BGPVIPPeer to the transport form. The
+// mapping mirrors the installer's ConfigMap producer so the peers file on the
+// nodes is byte-identical whichever source produced it: only BFD and MultiHop
+// are written (as "true"); HoldTimer and DirectlyConnected are the renderer's
+// defaults and stay absent, as do omitted enums and zero timers. A
+// passwordSecret is written as a reference to the openshift-config Secret,
+// never as plaintext.
+func bgpVIPPeerToJSON(peer mcfgv1alpha1.BGPVIPPeer) ctrlcommon.BGPVIPPeer {
+	out := ctrlcommon.BGPVIPPeer{
+		PeerAddress: peer.PeerAddress,
+		PeerASN:     peer.PeerASN,
+		Port:        peer.Port,
 	}
-	cm, err := optr.clusterCmLister.ConfigMaps("openshift-network-operator").Get("bgp-vip-config")
+	if peer.PasswordSecret.Name != "" {
+		out.PasswordSecret = &ctrlcommon.BGPVIPPasswordSecretRef{
+			Name:      peer.PasswordSecret.Name,
+			Namespace: ctrlcommon.OpenshiftConfigNamespace,
+		}
+	}
+	if peer.FailureDetection == mcfgv1alpha1.FailureDetectionBFD {
+		out.BFDEnabled = bgpVIPFlagEnabled
+	}
+	if peer.PeerReachability == mcfgv1alpha1.PeerReachabilityMultiHop {
+		out.EBGPMultiHop = bgpVIPFlagEnabled
+	}
+	// bare seconds: FRR's "timers <keepalive> <hold>" syntax
+	if peer.HoldTimeSeconds != 0 {
+		out.HoldTime = strconv.FormatInt(int64(peer.HoldTimeSeconds), 10)
+	}
+	if peer.KeepaliveTimeSeconds != 0 {
+		out.KeepaliveTime = strconv.FormatInt(int64(peer.KeepaliveTimeSeconds), 10)
+	}
+	return out
+}
+
+// bgpVIPPeersJSONFromCR serializes a BGPVIPConfig CR plus the cluster VIPs
+// into the ControllerConfig transport. Password Secrets are referenced, not
+// read. Without passwordSecret references the transport is byte-identical to
+// the Dev Preview config.json payload the bgp-vip-config ConfigMap used to
+// carry.
+func bgpVIPPeersJSONFromCR(cr *mcfgv1alpha1.BGPVIPConfig, infra *configv1.Infrastructure) (string, error) {
+	cfg := ctrlcommon.BGPVIPPeersConfig{
+		LocalASN: cr.Spec.LocalASN,
+	}
+	for _, community := range cr.Spec.Communities {
+		cfg.Communities = append(cfg.Communities, string(community))
+	}
+	cfg.DefaultPeers = make([]ctrlcommon.BGPVIPPeer, 0, len(cr.Spec.DefaultPeers))
+	for _, peer := range cr.Spec.DefaultPeers {
+		cfg.DefaultPeers = append(cfg.DefaultPeers, bgpVIPPeerToJSON(peer))
+	}
+	if len(cr.Spec.HostOverrides) > 0 {
+		cfg.HostOverrides = make(map[string][]ctrlcommon.BGPVIPPeer, len(cr.Spec.HostOverrides))
+		for _, override := range cr.Spec.HostOverrides {
+			peers := make([]ctrlcommon.BGPVIPPeer, 0, len(override.Peers))
+			for _, peer := range override.Peers {
+				peers = append(peers, bgpVIPPeerToJSON(peer))
+			}
+			cfg.HostOverrides[override.Hostname] = peers
+		}
+	}
+	if infra.Status.PlatformStatus != nil && infra.Status.PlatformStatus.BareMetal != nil {
+		cfg.APIVIPs = infra.Status.PlatformStatus.BareMetal.APIServerInternalIPs
+		cfg.IngressVIPs = infra.Status.PlatformStatus.BareMetal.IngressIPs
+	}
+	out, err := json.Marshal(cfg)
+	if err != nil {
+		return "", fmt.Errorf("failed to serialize BGPVIPConfig to the peers JSON payload: %w", err)
+	}
+	return string(out), nil
+}
+
+// getBGPVIPConfig returns the BGPVIPConfig "cluster" CR.
+func (optr *Operator) getBGPVIPConfig() (*mcfgv1alpha1.BGPVIPConfig, error) {
+	if optr.bgpVIPConfigLister == nil {
+		// The informer only exists when the BGPBasedVIPManagement gate is
+		// on; vipManagement=BGP without it cannot be rendered.
+		return nil, fmt.Errorf("BGP VIP management is enabled but the %s feature gate is not", features.FeatureGateBGPBasedVIPManagement)
+	}
+	obj, err := optr.bgpVIPConfigLister.Get("cluster")
+	if apierrors.IsNotFound(err) && optr.bgpVIPConfigListerSynced != nil && !optr.bgpVIPConfigListerSynced() {
+		// The dynamic informer is not waited on at startup; a cache miss
+		// before its first list must not degrade the operator, so ask the
+		// API server directly for that window.
+		obj, err = optr.bgpVIPConfigClient.Get(context.TODO(), "cluster", metav1.GetOptions{})
+	}
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			// The spec is rebuilt from scratch on every sync, so silently
 			// tolerating absence would blank the peers file fleet-wide.
 			// Degrade instead, holding the last good ControllerConfig.
-			return fmt.Errorf("BGP VIP management is enabled but the openshift-network-operator/bgp-vip-config ConfigMap is missing")
+			return nil, fmt.Errorf("BGP VIP management is enabled but the BGPVIPConfig 'cluster' resource is missing")
 		}
-		return fmt.Errorf("failed to read bgp-vip-config ConfigMap: %w", err)
+		return nil, fmt.Errorf("failed to read the BGPVIPConfig 'cluster' resource: %w", err)
 	}
-	raw := cm.Data["config.json"]
-	if raw == "" {
-		return fmt.Errorf("BGP VIP management is enabled but the bgp-vip-config ConfigMap has no config.json payload")
+	cr := &mcfgv1alpha1.BGPVIPConfig{}
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.UnstructuredContent(), cr); err != nil {
+		return nil, fmt.Errorf("failed to decode the BGPVIPConfig 'cluster' resource: %w", err)
 	}
-	peersJSON, err := compactBGPVIPPeersJSON(raw)
+	return cr, nil
+}
+
+// syncBGPVIPPeersJSON populates spec.BGPVIPPeersJSON from the BGPVIPConfig
+// "cluster" CR when BGP-based VIP management is enabled on a BareMetal
+// platform. The transport only ever carries passwordSecret references.
+//
+// The referenced Secrets are validated with the same resolver the renderers
+// use; its output (the resolved passwords) is discarded and never reaches the
+// ControllerConfig. A missing or invalid Secret fails the render: the error
+// is returned (operator Degraded), reported on the CR's Rendered condition,
+// and the last good ControllerConfig is kept, so the template controller
+// keeps rendering the last good references.
+func (optr *Operator) syncBGPVIPPeersJSON(spec *mcfgv1.ControllerConfigSpec, infra *configv1.Infrastructure) error {
+	// Any previously pending report is stale the moment a new render starts:
+	// a deleted CR or a disabled feature must not leave an old pointer being
+	// re-reported. The pointer is re-set below only on a successful render.
+	optr.bgpVIPConfigToReport = nil
+	if !ctrlcommon.IsBGPVIPManagement(infra) {
+		return nil
+	}
+	cr, err := optr.getBGPVIPConfig()
 	if err != nil {
 		return err
 	}
+	peersJSON, err := bgpVIPPeersJSONFromCR(cr, infra)
+	if err == nil {
+		// Validation only: the resolved peers file is discarded.
+		_, err = ctrlcommon.ResolveBGPVIPPeersJSON(peersJSON, optr.getBGPVIPPasswordSecret)
+	}
+	if err != nil {
+		if statusErr := optr.applyBGPVIPConfigRenderedStatus(cr, err); statusErr != nil {
+			klog.Errorf("Failed to update BGPVIPConfig status: %v", statusErr)
+		}
+		return err
+	}
 	spec.BGPVIPPeersJSON = peersJSON
+	// Rendering succeeded, but Rendered=True must only be reported once the
+	// ControllerConfig apply for this generation has succeeded (see
+	// reportBGPVIPConfigRendered, called from syncControllerConfig).
+	// Reporting here would claim success while the fleet still runs the
+	// previous generation's peers.
+	optr.bgpVIPConfigToReport = cr
 	return nil
+}
+
+// reportBGPVIPConfigRendered reports the outcome of the ControllerConfig
+// apply on the BGPVIPConfig Rendered condition. It must be called after the
+// ApplyControllerConfig attempt in syncControllerConfig: Rendered=True is
+// only truthful once the rendered peers actually reached the
+// ControllerConfig; on apply failure the condition goes
+// Rendered=False/RenderFailed.
+func (optr *Operator) reportBGPVIPConfigRendered(applyErr error) {
+	cr := optr.bgpVIPConfigToReport
+	if cr == nil {
+		return
+	}
+	// The pending report is consumed exactly once; a later ControllerConfig
+	// apply without a fresh render (e.g. after the CR is deleted) must not
+	// re-report status from a stale pointer.
+	optr.bgpVIPConfigToReport = nil
+	if applyErr != nil {
+		applyErr = fmt.Errorf("failed to apply the ControllerConfig carrying the rendered BGP VIP peers: %w", applyErr)
+	}
+	if statusErr := optr.applyBGPVIPConfigRenderedStatus(cr, applyErr); statusErr != nil {
+		klog.Errorf("Failed to update BGPVIPConfig status: %v", statusErr)
+	}
+}
+
+// applyBGPVIPConfigRenderedStatus server-side-applies the Rendered condition
+// (with its observedGeneration; the API has no status-level one) to the
+// BGPVIPConfig status subresource. There are no
+// generated applyconfigurations for machineconfiguration/v1alpha1's
+// BGPVIPConfig in openshift/client-go yet, so the apply configuration is a
+// hand-built unstructured object sent through the dynamic client; conditions
+// is a listType=map keyed by type, so SSA merges it without clobbering other
+// writers (e.g. the cluster-network-operator's SessionsConfigured condition).
+func (optr *Operator) applyBGPVIPConfigRenderedStatus(cr *mcfgv1alpha1.BGPVIPConfig, syncErr error) error {
+	if optr.bgpVIPConfigClient == nil {
+		return nil
+	}
+	desired := metav1.Condition{
+		Type:               mcfgv1alpha1.BGPVIPConfigRendered,
+		Status:             metav1.ConditionTrue,
+		Reason:             "AsExpected",
+		Message:            "Per-node BGP peer configuration rendered",
+		ObservedGeneration: cr.Generation,
+		LastTransitionTime: metav1.Now(),
+	}
+	if syncErr != nil {
+		desired.Status = metav1.ConditionFalse
+		desired.Reason = "RenderFailed"
+		desired.Message = syncErr.Error()
+	}
+	if existing := apimeta.FindStatusCondition(cr.Status.Conditions, mcfgv1alpha1.BGPVIPConfigRendered); existing != nil {
+		if existing.Status == desired.Status {
+			// Preserve the transition timestamp so repeated syncs do not
+			// churn the object (and re-trigger this very sync loop).
+			desired.LastTransitionTime = existing.LastTransitionTime
+		}
+		if existing.Status == desired.Status && existing.Reason == desired.Reason &&
+			existing.Message == desired.Message && existing.ObservedGeneration == desired.ObservedGeneration {
+			return nil
+		}
+	}
+	condition := map[string]interface{}{
+		"type":               desired.Type,
+		"status":             string(desired.Status),
+		"reason":             desired.Reason,
+		"message":            desired.Message,
+		"observedGeneration": desired.ObservedGeneration,
+		"lastTransitionTime": desired.LastTransitionTime.UTC().Format(time.RFC3339),
+	}
+	apply := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": mcfgv1alpha1.GroupVersion.String(),
+		"kind":       "BGPVIPConfig",
+		"metadata": map[string]interface{}{
+			"name": cr.Name,
+		},
+		"status": map[string]interface{}{
+			"conditions": []interface{}{condition},
+		},
+	}}
+	_, err := optr.bgpVIPConfigClient.ApplyStatus(context.TODO(), cr.Name, apply, metav1.ApplyOptions{
+		FieldManager: "machine-config-operator",
+		Force:        true,
+	})
+	return err
 }
 
 //nolint:gocyclo
@@ -675,7 +892,7 @@ func (optr *Operator) syncRenderConfig(_ *renderConfig, _ *configv1.ClusterOpera
 		templatectrl.KubeVIPKey:               imgs.KubeVip,
 	}
 
-	ignitionHost, err := getIgnitionHost(&infra.Status)
+	ignitionHost, err := server.GetIgnitionHost(&infra.Status)
 	if err != nil {
 		return err
 	}
@@ -705,7 +922,23 @@ func (optr *Operator) syncRenderConfig(_ *renderConfig, _ *configv1.ClusterOpera
 		optr.setOperatorLogLevel(mcop.Spec.OperatorLogLevel)
 	}
 
-	optr.renderConfig = getRenderConfig(optr.namespace, string(kubeAPIServerServingCABytes), spec, &imgs.RenderConfigImages, infra, pointerConfigData, apiServer, fmt.Sprintf("%d", optr.logLevel))
+	fipsEnabled, err := ctrlcommon.IsFIPSEnabledForCluster(optr.mcLister)
+	if err != nil {
+		return fmt.Errorf("determining FIPS mode for TLS group filtering: %w", err)
+	}
+
+	groupOpts := ctrlcommon.TLSGroupsOptions{
+		FIPSEnabled: fipsEnabled,
+		Enabled:     optr.fgHandler.Enabled(features.FeatureGateTLSGroupPreferences),
+	}
+	var tlsGroups []string
+	for _, id := range ctrlcommon.GetSecurityProfileGroupsFromAPIServer(apiServer, groupOpts) {
+		tlsGroups = append(tlsGroups, strconv.FormatInt(int64(id), 10))
+	}
+
+	// The MCS is reached at the same host it serves Ignition from, so reuse the
+	// host already computed for the pointer config.
+	optr.renderConfig = getRenderConfig(optr.namespace, string(kubeAPIServerServingCABytes), spec, &imgs.RenderConfigImages, infra, pointerConfigData, apiServer, fmt.Sprintf("%d", optr.logLevel), tlsGroups, fmt.Sprintf("https://%s", ignitionHost))
 
 	return nil
 }
@@ -734,7 +967,7 @@ func (optr *Operator) getTrustedBundle(proxy *configv1.Proxy) ([]byte, error) {
 		if !certPool.AppendCertsFromPEM(additionalTrustBundle) {
 			return nil, fmt.Errorf("configmap %s/%s doesn't have a valid PEM bundle", ctrlcommon.OpenshiftConfigNamespace, "user-ca-bundle")
 		}
-		trustBundle = append(trustBundle, additionalTrustBundle...)
+		trustBundle = appendPEMBundle(trustBundle, additionalTrustBundle)
 	}
 
 	// this is the trusted bundle specific for proxy things and can differ from the generic one above.
@@ -747,38 +980,21 @@ func (optr *Operator) getTrustedBundle(proxy *configv1.Proxy) ([]byte, error) {
 			if !certPool.AppendCertsFromPEM(proxyTrustBundle) {
 				return nil, fmt.Errorf("configmap %s/%s doesn't have a valid PEM bundle", ctrlcommon.OpenshiftConfigNamespace, proxy.Spec.TrustedCA.Name)
 			}
-			trustBundle = append(trustBundle, proxyTrustBundle...)
+			trustBundle = appendPEMBundle(trustBundle, proxyTrustBundle)
 		}
 	}
 	return trustBundle, nil
 }
 
-func getIgnitionHost(infraStatus *configv1.InfrastructureStatus) (string, error) {
-	internalURL := infraStatus.APIServerInternalURL
-	internalURLParsed, err := url.Parse(internalURL)
-	if err != nil {
-		return "", err
+// appendPEMBundle appends next to bundle, adding a newline separator if bundle lacks a trailing one.
+func appendPEMBundle(bundle, next []byte) []byte {
+	if len(next) == 0 {
+		return bundle
 	}
-	securePortStr := strconv.Itoa(server.SecurePort)
-	ignitionHost := fmt.Sprintf("%s:%s", internalURLParsed.Hostname(), securePortStr)
-	if infraStatus.PlatformStatus != nil {
-		switch infraStatus.PlatformStatus.Type {
-		case configv1.BareMetalPlatformType:
-			ignitionHost = net.JoinHostPort(infraStatus.PlatformStatus.BareMetal.APIServerInternalIPs[0], securePortStr)
-		case configv1.OpenStackPlatformType:
-			ignitionHost = net.JoinHostPort(infraStatus.PlatformStatus.OpenStack.APIServerInternalIPs[0], securePortStr)
-		case configv1.OvirtPlatformType:
-			ignitionHost = net.JoinHostPort(infraStatus.PlatformStatus.Ovirt.APIServerInternalIPs[0], securePortStr)
-		case configv1.VSpherePlatformType:
-			if infraStatus.PlatformStatus.VSphere != nil {
-				if len(infraStatus.PlatformStatus.VSphere.APIServerInternalIPs) > 0 {
-					ignitionHost = net.JoinHostPort(infraStatus.PlatformStatus.VSphere.APIServerInternalIPs[0], securePortStr)
-				}
-			}
-		}
+	if len(bundle) > 0 && bundle[len(bundle)-1] != '\n' {
+		bundle = append(bundle, '\n')
 	}
-
-	return ignitionHost, nil
+	return append(bundle, next...)
 }
 
 func (optr *Operator) syncMachineConfigPools(config *renderConfig, _ *configv1.ClusterOperator) error {
@@ -872,6 +1088,25 @@ func (optr *Operator) syncMachineConfigPools(config *renderConfig, _ *configv1.C
 		}
 		_, _, err = resourceapply.ApplySecret(context.TODO(), optr.kubeClient.CoreV1(), optr.libgoRecorder, p)
 		if err != nil {
+			return err
+		}
+
+		// Machines created by Cluster API MachineSets read their user-data from the
+		// openshift-cluster-api namespace. The CAPI providers expect the Ignition config under
+		// "value" and a "format" key, not the Machine API "userData"/"disableTemplating" keys.
+		capiSecret := p.DeepCopy()
+		capiSecret.Namespace = ctrlcommon.ClusterAPINamespace
+		capiSecret.Data = map[string][]byte{
+			"format": []byte("ignition"),
+			"value":  pointerConfigData,
+		}
+		_, _, err = resourceapply.ApplySecret(context.TODO(), optr.kubeClient.CoreV1(), optr.libgoRecorder, capiSecret)
+		if err != nil {
+			// The Cluster API namespace only exists when Cluster API is in use.
+			if apierrors.IsNotFound(err) {
+				klog.V(4).Infof("Skipping secret %s: namespace %s not found", capiSecret.Name, capiSecret.Namespace)
+				continue
+			}
 			return err
 		}
 	}
@@ -1230,6 +1465,7 @@ func (optr *Operator) syncControllerConfig(config *renderConfig) error {
 	cc.Annotations[ctrlcommon.ReleaseImageVersionAnnotationKey] = optrVersion
 
 	_, _, err = mcoResourceApply.ApplyControllerConfig(optr.client.MachineconfigurationV1(), cc)
+	optr.reportBGPVIPConfigRendered(err)
 	if err != nil {
 		return err
 	}
@@ -1286,10 +1522,12 @@ func (optr *Operator) syncMachineConfigController(config *renderConfig, _ *confi
 		paths.validatingAdmissionPolicies = append(paths.validatingAdmissionPolicies,
 			mccMachineConfigPoolOSImageStreamValidatingAdmissionPolicyPath,
 			mccOSImageStreamDeletionGuardValidatingAdmissionPolicyPath,
+			mccOSImageStreamDowngradeGuardValidatingAdmissionPolicyPath,
 		)
 		paths.validatingAdmissionPolicyBindings = append(paths.validatingAdmissionPolicyBindings,
 			mccMachineConfigPoolOSImageStreamValidatingAdmissionPolicyBindingPath,
 			mccOSImageStreamDeletionGuardValidatingAdmissionPolicyBindingPath,
+			mccOSImageStreamDowngradeGuardValidatingAdmissionPolicyBindingPath,
 		)
 	}
 	if optr.fgHandler.Enabled(features.FeatureGateManagedBootImagesCPMS) {
@@ -1750,6 +1988,11 @@ func (optr *Operator) syncMachineConfigServer(config *renderConfig, _ *configv1.
 	paths := manifestPaths{
 		clusterRoles: []string{
 			mcsClusterRoleManifestPath,
+			mcsEventsClusterRoleManifestPath,
+		},
+		roleBindings: []string{
+			mcsEventsRoleBindingDefaultManifestPath,
+			mcsEventsRoleBindingTargetManifestPath,
 		},
 		clusterRoleBindings: []string{
 			mcsClusterRoleBindingManifestPath,
@@ -2216,7 +2459,7 @@ func setGVK(obj runtime.Object, scheme *runtime.Scheme) error {
 	return nil
 }
 
-func getRenderConfig(tnamespace, kubeAPIServerServingCA string, ccSpec *mcfgv1.ControllerConfigSpec, imgs *ctrlcommon.RenderConfigImages, infra *configv1.Infrastructure, pointerConfigData []byte, apiServer *configv1.APIServer, logLevel string) *renderConfig {
+func getRenderConfig(tnamespace, kubeAPIServerServingCA string, ccSpec *mcfgv1.ControllerConfigSpec, imgs *ctrlcommon.RenderConfigImages, infra *configv1.Infrastructure, pointerConfigData []byte, apiServer *configv1.APIServer, logLevel string, tlsGroups []string, mcsURL string) *renderConfig {
 	tlsMinVersion, tlsCipherSuites := ctrlcommon.GetSecurityProfileCiphersFromAPIServer(apiServer)
 	return &renderConfig{
 		TargetNamespace:        tnamespace,
@@ -2226,10 +2469,12 @@ func getRenderConfig(tnamespace, kubeAPIServerServingCA string, ccSpec *mcfgv1.C
 		Images:                 imgs,
 		KubeAPIServerServingCA: kubeAPIServerServingCA,
 		APIServerURL:           infra.Status.APIServerInternalURL,
+		MCSURL:                 mcsURL,
 		PointerConfig:          string(pointerConfigData),
 		Infra:                  *infra,
 		TLSMinVersion:          tlsMinVersion,
 		TLSCipherSuites:        tlsCipherSuites,
+		TLSGroups:              tlsGroups,
 		LogLevel:               logLevel,
 	}
 }
@@ -2370,25 +2615,6 @@ func (optr *Operator) getImageRegistryPullSecrets() ([]byte, error) {
 		mergedPullSecrets, err := json.Marshal(dockerConfigJSON)
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal the merged pull secrets: %w", err)
-		}
-
-		// Ensure nodes can authenticate to the internal release image (IRI)
-		// registry when pulling images during OS updates. The credentials
-		// added here become part of ControllerConfig.Spec.InternalRegistryPullSecret,
-		// which is the auth source the OS-update path (rpm-ostree/bootc) uses;
-		// that path is separate from the kubelet's pull secret, so IRI credentials
-		// must be supplied here in addition to the render-time merge. When IRI is
-		// not enabled on the cluster this merge makes no changes.
-		//
-		// The base domain comes from the cluster DNS object fetched above rather
-		// than from ControllerConfig: ControllerConfig.Spec.DNS is that same
-		// object, so going through the lister would add a dependency that can
-		// fail before the first ControllerConfig exists without telling us
-		// anything new.
-		iriMerger := ctrlcommon.NewIRISecretMergerWithBaseDomain(optr.mcoSecretLister, optr.iriLister, dns.Spec.BaseDomain)
-		mergedPullSecrets, err = iriMerger.Merge(mergedPullSecrets)
-		if err != nil {
-			return nil, fmt.Errorf("failed to merge IRI registry credentials into image registry pull secrets: %w", err)
 		}
 
 		return mergedPullSecrets, nil

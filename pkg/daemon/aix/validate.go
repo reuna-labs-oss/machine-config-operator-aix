@@ -3,9 +3,10 @@ package aix
 import (
 	"errors"
 	"fmt"
+	"os/user"
 	"strings"
 
-	ign3types "github.com/coreos/ignition/v2/config/v3_5/types"
+	ign3types "github.com/coreos/ignition/v2/config/v3_6/types"
 	mcfgv1 "github.com/openshift/api/machineconfiguration/v1"
 )
 
@@ -60,4 +61,28 @@ func ValidateMachineConfig(mc *mcfgv1.MachineConfig, ign *ign3types.Config) erro
 		return nil
 	}
 	return fmt.Errorf("MachineConfig %s cannot be applied to an AIX node: %w", mc.Name, errors.Join(errs...))
+}
+
+// ValidateUsers checks that the account that receives the SSH keys and the
+// password of a config exists. The daemon does not create users, and would
+// otherwise skip them without an error. The lookups are user.Lookup and
+// user.LookupGroup, except in tests.
+func ValidateUsers(ign *ign3types.Config, name, group string, lookup func(string) (*user.User, error), lookupGroup func(string) (*user.Group, error)) error {
+	wanted := false
+	for _, u := range ign.Passwd.Users {
+		wanted = wanted || len(u.SSHAuthorizedKeys) > 0 || (u.PasswordHash != nil && *u.PasswordHash != "")
+	}
+	if !wanted {
+		return nil
+	}
+	_, err := lookupGroup(group)
+	if err == nil {
+		_, err = lookup(name)
+	}
+	if err != nil {
+		return fmt.Errorf("the config sets SSH keys or a password for the user %s, which needs the user and the group %s on this host: %w; "+
+			"create them with \"mkgroup %s; mkuser pgrp=%s home=/home/%s %s\" (install-mcd.sh does so) or remove the user from the MachineConfigs of the pool",
+			name, group, err, group, group, name, name)
+	}
+	return nil
 }

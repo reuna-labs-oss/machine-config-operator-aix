@@ -9,9 +9,11 @@ import (
 	"time"
 
 	osconfigv1 "github.com/openshift/api/config/v1"
+	features "github.com/openshift/api/features"
 	machinev1beta1 "github.com/openshift/api/machine/v1beta1"
 	opv1 "github.com/openshift/api/operator/v1"
 	ctrlcommon "github.com/openshift/machine-config-operator/pkg/controller/common"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	kubeErrs "k8s.io/apimachinery/pkg/util/errors"
@@ -26,23 +28,30 @@ import (
 	"github.com/openshift/machine-config-operator/pkg/controller/bootimage/marketplace"
 )
 
-// syncMAPIMachineSets will attempt to enqueue every machineset
+// syncMAPIMachineSets will attempt to enqueue every machineset.
+// Returns the oldest RHCOS version across all marketplace MAPI MachineSets
+// (empty for non-marketplace clusters). The caller uses this for skew enforcement.
 // nolint:dupl // I separated this from syncControlPlaneMachineSets for readability
-func (ctrl *Controller) syncMAPIMachineSets(reason string) {
+func (ctrl *Controller) syncMAPIMachineSets(reason string) string {
+	ctrl.mapiStats = MachineResourceStats{}
 
 	// Get MachineConfiguration to determine which resources are enrolled
 	mcop, err := ctrl.mcopLister.Get(ctrlcommon.MCOOperatorKnobsObjectName)
 	if err != nil {
 		klog.Errorf("Failed to get MachineConfiguration: %v", err)
-		ctrl.updateConditions(reason, fmt.Errorf("failed to get MachineConfiguration while enqueueing MAPI MachineSets: %w", err), opv1.MachineConfigurationBootImageUpdateDegraded)
-		return
+		ctrl.mapiStats.erroredCount++
+		ctrl.mapiStats.syncErr = fmt.Errorf("failed to get MachineConfiguration while enqueueing MAPI MachineSets: %w", err)
+		ctrl.updateConditions(reason, nil, opv1.MachineConfigurationBootImageUpdateDegraded)
+		return ""
 	}
 
 	machineManagerFound, machineResourceSelector, err := getMachineResourceSelectorFromMachineManagers(mcop.Status.ManagedBootImagesStatus.MachineManagers, opv1.MachineAPI, opv1.MachineSets)
 	if err != nil {
 		klog.Errorf("failed to create a machineset selector while enqueueing MAPI machineset %v", err)
-		ctrl.updateConditions(reason, fmt.Errorf("failed to create a machineset selector while enqueueing MAPI machineset %w", err), opv1.MachineConfigurationBootImageUpdateDegraded)
-		return
+		ctrl.mapiStats.erroredCount++
+		ctrl.mapiStats.syncErr = fmt.Errorf("failed to create a machineset selector while enqueueing MAPI machineset %w", err)
+		ctrl.updateConditions(reason, nil, opv1.MachineConfigurationBootImageUpdateDegraded)
+		return ""
 	}
 	if !machineManagerFound {
 		klog.V(4).Infof("No MAPI machineset manager was found, so no MAPI machinesets will be enrolled.")
@@ -56,8 +65,10 @@ func (ctrl *Controller) syncMAPIMachineSets(reason string) {
 	mapiMachineSets, err := ctrl.mapiMachineSetLister.List(machineResourceSelector)
 	if err != nil {
 		klog.Errorf("failed to fetch MachineSet list while enqueueing MAPI MachineSets %v", err)
-		ctrl.updateConditions(reason, fmt.Errorf("failed to fetch MachineSet list while enqueueing MAPI MachineSets %w", err), opv1.MachineConfigurationBootImageUpdateDegraded)
-		return
+		ctrl.mapiStats.erroredCount++
+		ctrl.mapiStats.syncErr = fmt.Errorf("failed to fetch MachineSet list while enqueueing MAPI MachineSets %w", err)
+		ctrl.updateConditions(reason, nil, opv1.MachineConfigurationBootImageUpdateDegraded)
+		return ""
 	}
 
 	// If no machine resources were enrolled; exit the enqueue process without errors.
@@ -75,16 +86,14 @@ func (ctrl *Controller) syncMAPIMachineSets(reason string) {
 		configMap, err = ctrl.mcoCmLister.ConfigMaps(ctrlcommon.MCONamespace).Get(ctrlcommon.BootImagesConfigMapName)
 		if err != nil {
 			klog.Errorf("failed to fetch coreos-bootimages config map: %v", err)
-			ctrl.updateConditions(reason, fmt.Errorf("failed to fetch coreos-bootimages config map: %w", err), opv1.MachineConfigurationBootImageUpdateDegraded)
-			return
+			ctrl.mapiStats.erroredCount++
+			ctrl.mapiStats.syncErr = fmt.Errorf("failed to fetch coreos-bootimages config map: %w", err)
+			ctrl.updateConditions(reason, nil, opv1.MachineConfigurationBootImageUpdateDegraded)
+			return ""
 		}
 	}
 
-	// Reset stats before initiating reconciliation loop
-	ctrl.mapiStats.inProgress = 0
 	ctrl.mapiStats.totalCount = len(mapiMachineSets)
-	ctrl.mapiStats.skippedCount = 0
-	ctrl.mapiStats.erroredCount = 0
 
 	// Signal start of reconciliation process, by setting progressing to true
 	var syncErrors []error
@@ -113,21 +122,9 @@ func (ctrl *Controller) syncMAPIMachineSets(reason string) {
 		// Update progressing conditions every step of the loop
 		ctrl.updateConditions(reason, nil, opv1.MachineConfigurationBootImageUpdateProgressing)
 	}
-	// Update/Clear degrade conditions based on errors from this loop
-	ctrl.updateConditions(reason, kubeErrs.NewAggregate(syncErrors), opv1.MachineConfigurationBootImageUpdateDegraded)
-	switch {
-	case ctrl.mapiStats.skippedCount == 0 && len(syncErrors) == 0:
-		// All MachineSets reconciled cleanly — record the current OCP version.
-		ctrl.updateClusterBootImage(rhcosVersion)
-	case ctrl.mapiStats.skippedCount > 0 && len(syncErrors) == 0:
-		// One or more MachineSets were reconcileSkipped without an error. The existing
-		// ClusterBootImageAutomatic value is no longer trustworthy (a new or changed
-		// MachineSet may be running an older image), so reset it to the cluster install
-		// version to ensure the skew check surfaces a violation if warranted.
-		ctrl.resetClusterBootImage()
-	}
-	// Errors (syncErrors > 0) are already surfaced via the Degraded condition, which
-	// checkBootImageControllerReady checks first — no boot image record update needed.
+	ctrl.mapiStats.syncErr = kubeErrs.NewAggregate(syncErrors)
+	ctrl.updateConditions(reason, nil, opv1.MachineConfigurationBootImageUpdateDegraded)
+	return rhcosVersion
 }
 
 // syncMAPIMachineSet will attempt to reconcile the provided machineset.
@@ -135,7 +132,8 @@ func (ctrl *Controller) syncMAPIMachineSets(reason string) {
 // boot image update that requires manual intervention; rather than returning an
 // error immediately, the condition is surfaced via skew enforcement.
 // reconcileSkipped=false means a patch was applied, the MachineSet was already up to
-// date, or it is out of scope for the MAPI path (e.g. migrated to CAPI authority).
+// date, it was deleted before it could be patched, or it is out of scope for the MAPI
+// path (e.g. migrated to CAPI authority).
 func (ctrl *Controller) syncMAPIMachineSet(machineSet *machinev1beta1.MachineSet, configMap *corev1.ConfigMap) (bool, string, error) {
 
 	startTime := time.Now()
@@ -143,6 +141,22 @@ func (ctrl *Controller) syncMAPIMachineSet(machineSet *machinev1beta1.MachineSet
 	defer func() {
 		klog.V(4).Infof("Finished syncing MAPI machineset %q (%v)", machineSet.Name, time.Since(startTime))
 	}()
+
+	// If MachineAPIMigration is enabled, skip MachineSets that have been migrated to
+	// CAPI authority or are currently migrating. Writing to the MAPI copy at this point
+	// would conflict with the cluster-capi-operator sync controller, which treats the
+	// CAPI copy as the source of truth once migration is complete.
+	if ctrl.fgHandler.Enabled(features.FeatureGateMachineAPIMigration) {
+		switch machineSet.Status.AuthoritativeAPI {
+		case machinev1beta1.MachineAuthorityClusterAPI, machinev1beta1.MachineAuthorityMigrating:
+			klog.Infof("MachineSet %s has authoritativeAPI=%s, removing from MAPI boot image tracking", machineSet.Name, machineSet.Status.AuthoritativeAPI)
+			// Remove from MAPI hot loop state — this MachineSet is no longer in scope
+			// for the MAPI path. Returning false (not patchSkipped) so it does not
+			// block skew enforcement on the MAPI side; the CAPI sync path owns it now.
+			delete(ctrl.mapiBootImageState, machineSet.Name)
+			return false, "", nil
+		}
+	}
 
 	// If the machineset has an owner reference, exit and log error. This means
 	// that the machineset may be managed by another workflow and should not be reconciled.
@@ -164,7 +178,7 @@ func (ctrl *Controller) syncMAPIMachineSet(machineSet *machinev1beta1.MachineSet
 	// Skip if this is a windows machineset. Not counted as skipped since the MCO
 	// intentionally excludes Windows machinesets.
 	if os, ok := machineSet.Spec.Template.Labels[OSLabelKey]; ok {
-		if os == "Windows" {
+		if os == WindowsOSLabel {
 			klog.Infof("machineset %s has a windows os label, skipping boot image update", machineSet.Name)
 			return false, "", nil
 		}
@@ -193,8 +207,18 @@ func (ctrl *Controller) syncMAPIMachineSet(machineSet *machinev1beta1.MachineSet
 		return false, "", fmt.Errorf("failed to fetch infra object during machineset sync: %w", err)
 	}
 
+	// Only vSphere downloads boot images; fetch the CA certificates that the download must trust in
+	// addition to the system roots
+	var additionalTrustBundle []byte
+	if infra.Status.PlatformStatus != nil && infra.Status.PlatformStatus.Type == osconfigv1.VSpherePlatformType {
+		additionalTrustBundle, err = ctrl.getAdditionalTrustBundle()
+		if err != nil {
+			return false, "", fmt.Errorf("failed to fetch additional trust bundle during machineset sync: %w", err)
+		}
+	}
+
 	// Check if the this MachineSet requires an update
-	patchRequired, reconcileSkipped, newMachineSet, rhcosVersion, err := checkMachineSet(infra, machineSet, configMap, arch, ctrl.kubeClient)
+	patchRequired, reconcileSkipped, newMachineSet, rhcosVersion, err := checkMachineSet(infra, machineSet, configMap, arch, ctrl.kubeClient, additionalTrustBundle)
 	if err != nil {
 		return false, "", fmt.Errorf("failed to reconcile machineset %s, err: %w", machineSet.Name, err)
 	}
@@ -209,6 +233,14 @@ func (ctrl *Controller) syncMAPIMachineSet(machineSet *machinev1beta1.MachineSet
 		}
 		klog.Infof("Patching MAPI machineset %s", machineSet.Name)
 		if err := ctrl.patchMachineSet(machineSet, newMachineSet); err != nil {
+			// The lister can return a MachineSet that has already been deleted from the API
+			// server. The PATCH is the only API call in patchMachineSet, so NotFound means the
+			// object is gone: there is nothing to update, and its delete event triggers a fresh
+			// sync. Do not record boot image state or report a version for it.
+			if apierrors.IsNotFound(err) {
+				klog.Infof("MAPI machineset %s was not found while patching, it was likely deleted; no boot image update applied", machineSet.Name)
+				return false, "", nil
+			}
 			return false, "", err
 		}
 		ctrl.recordMAPIBootImageState(newMachineSet, configMap, infra, arch)

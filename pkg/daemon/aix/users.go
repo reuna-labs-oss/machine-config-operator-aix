@@ -3,6 +3,7 @@ package aix
 import (
 	"context"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 
@@ -41,32 +42,40 @@ func ValidatePasswordHash(hash string) error {
 	}
 }
 
-// ParseLssecPassword parses `lssec -f /etc/security/passwd -s <user> -a password`
-// output, which looks like "core password=<hash>".
-func ParseLssecPassword(out []byte, user string) (string, bool) {
-	for _, line := range strings.Split(string(out), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 || fields[0] != user {
+// passwordFile holds the password hashes, in one stanza per user. lssec does
+// not show this attribute.
+const passwordFile = "/etc/security/passwd"
+
+// ParsePasswordStanza returns the password of user in a file like
+// /etc/security/passwd:
+//
+//	core:
+//		password = {ssha512}06$salt$hash
+//		lastupdate = 1767250000
+func ParsePasswordStanza(data []byte, user string) (string, bool) {
+	stanza := ""
+	for _, line := range strings.Split(string(data), "\n") {
+		if name, ok := strings.CutSuffix(strings.TrimRight(line, " \t"), ":"); ok && name == strings.TrimSpace(name) {
+			stanza = name
 			continue
 		}
-		for _, f := range fields[1:] {
-			if v, ok := strings.CutPrefix(f, "password="); ok {
-				return v, true
-			}
+		key, value, ok := strings.Cut(line, "=")
+		if ok && stanza == user && strings.TrimSpace(key) == "password" {
+			return strings.TrimSpace(value), true
 		}
 	}
 	return "", false
 }
 
 // GetPasswordHash returns the hash stored in /etc/security/passwd for user, or
-// "" if it cannot be read (the caller then just sets it).
-func GetPasswordHash(ctx context.Context, r Runner, user string) string {
-	out, err := r.Run(ctx, CmdLssec, "-f", "/etc/security/passwd", "-s", user, "-a", "password")
+// "" if there is none or it cannot be read (the caller then just sets it).
+func GetPasswordHash(user string) string {
+	data, err := os.ReadFile(passwordFile)
 	if err != nil {
-		klog.V(2).Infof("could not read password stanza for %s: %v", user, err)
+		klog.V(2).Infof("could not read the password of %s: %v", user, err)
 		return ""
 	}
-	hash, _ := ParseLssecPassword(out, user)
+	hash, _ := ParsePasswordStanza(data, user)
 	return hash
 }
 

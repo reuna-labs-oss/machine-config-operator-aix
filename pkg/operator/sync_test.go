@@ -3,13 +3,22 @@ package operator
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
 	"net"
 	"os"
 	"path/filepath"
 	"testing"
 	"text/template"
+	"time"
 
 	configv1 "github.com/openshift/api/config/v1"
 	features "github.com/openshift/api/features"
@@ -22,11 +31,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
-	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 
 	mcfgv1 "github.com/openshift/api/machineconfiguration/v1"
+	mcfgv1alpha1 "github.com/openshift/api/machineconfiguration/v1alpha1"
 	opv1 "github.com/openshift/api/operator/v1"
 	configlistersv1 "github.com/openshift/client-go/config/listers/config/v1"
 	fakeclientmachineconfigv1 "github.com/openshift/client-go/machineconfiguration/clientset/versioned/fake"
@@ -36,8 +45,13 @@ import (
 	fakemcopclientset "github.com/openshift/client-go/operator/clientset/versioned/fake"
 	mcoplistersv1 "github.com/openshift/client-go/operator/listers/operator/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic/dynamiclister"
+	fakedynamic "k8s.io/client-go/dynamic/fake"
+	clienttesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 )
 
 func TestSyncCloudConfig(t *testing.T) {
@@ -202,35 +216,306 @@ func withBareMetalVIPManagement(vipManagement configv1.VIPManagementType) infraO
 	}
 }
 
-func buildBGPVIPConfigMap(configJSON string) *corev1.ConfigMap {
-	return &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: "openshift-network-operator",
-			Name:      "bgp-vip-config",
-		},
-		Data: map[string]string{
-			"config.json": configJSON,
-		},
+func withDualStackVIPs() infraOption {
+	return func(infra *configv1.Infrastructure) {
+		infra.Status.PlatformStatus.BareMetal.APIServerInternalIPs = []string{"192.168.111.5", "fd2e:6f44:5dd8:c956::5"}
+		infra.Status.PlatformStatus.BareMetal.IngressIPs = []string{"192.168.111.4", "fd2e:6f44:5dd8:c956::4"}
 	}
 }
 
+func buildBGPVIPConfigCR(opts ...func(*mcfgv1alpha1.BGPVIPConfig)) *mcfgv1alpha1.BGPVIPConfig {
+	cr := &mcfgv1alpha1.BGPVIPConfig{
+		TypeMeta:   metav1.TypeMeta{APIVersion: mcfgv1alpha1.GroupVersion.String(), Kind: "BGPVIPConfig"},
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster", Generation: 3},
+		Spec: mcfgv1alpha1.BGPVIPConfigSpec{
+			LocalASN: 64512,
+			DefaultPeers: []mcfgv1alpha1.BGPVIPPeer{
+				{PeerAddress: "192.168.111.1", PeerASN: 64513},
+				{PeerAddress: "fd2e:6f44:5dd8:c956::1", PeerASN: 64513},
+			},
+		},
+	}
+	for _, o := range opts {
+		o(cr)
+	}
+	return cr
+}
+
+// Golden payloads shared by the BGP VIP tests. legacyFullPeersFile is the
+// exact node-file payload the operator wrote into the ControllerConfig before
+// passwords moved out of it (resolved plaintext in "password"); the template
+// and bootstrap renderers must still produce it byte-for-byte from
+// fullPeersTransport, which carries a passwordSecret reference instead.
+const (
+	legacyFullPeersFile = `{"localASN":64512,"defaultPeers":[{"peerAddress":"192.168.111.1","peerASN":64513,"password":"s3cret","port":1790,"bfdEnabled":"true","ebgpMultiHop":"true","holdTime":"90","keepaliveTime":"30"}],"communities":["64512:100","64512:4200000000:300"],"apiVIPs":["192.168.111.5"],"ingressVIPs":["192.168.111.4"],"hostOverrides":{"master-0":[{"peerAddress":"192.168.111.2","peerASN":64514,"holdTime":"180"}]}}`
+	fullPeersTransport  = `{"localASN":64512,"defaultPeers":[{"peerAddress":"192.168.111.1","peerASN":64513,"passwordSecret":{"name":"bgp-peer-pw","namespace":"openshift-config"},"port":1790,"bfdEnabled":"true","ebgpMultiHop":"true","holdTime":"90","keepaliveTime":"30"}],"communities":["64512:100","64512:4200000000:300"],"apiVIPs":["192.168.111.5"],"ingressVIPs":["192.168.111.4"],"hostOverrides":{"master-0":[{"peerAddress":"192.168.111.2","peerASN":64514,"holdTime":"180"}]}}`
+	// simplePeersTransport / legacySimplePeersFile: one default peer with a
+	// passwordSecret, as transport and as the pre-change payload.
+	simplePeersTransport  = `{"localASN":64512,"defaultPeers":[{"peerAddress":"192.168.111.1","peerASN":64513,"passwordSecret":{"name":"bgp-peer-pw","namespace":"openshift-config"}}],"apiVIPs":["192.168.111.5"],"ingressVIPs":["192.168.111.4"]}`
+	legacySimplePeersFile = `{"localASN":64512,"defaultPeers":[{"peerAddress":"192.168.111.1","peerASN":64513,"password":"s3cret"}],"apiVIPs":["192.168.111.5"],"ingressVIPs":["192.168.111.4"]}`
+	// bgpLeakMarker is a synthetic password used to prove that no error,
+	// status or spec ever carries Secret contents.
+	bgpLeakMarker = "SYNTHETIC-LEAK-MARKER"
+)
+
+// bgpPasswordSecret builds a basic-auth password Secret in openshift-config.
+func bgpPasswordSecret(name string, password []byte) *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "openshift-config"},
+		Type:       corev1.SecretTypeBasicAuth,
+		Data:       map[string][]byte{"password": password},
+	}
+}
+
+// bgpSecretGetter serves the given Secrets.
+func bgpSecretGetter(secrets ...*corev1.Secret) ctrlcommon.BGPVIPSecretGetter {
+	return func(namespace, name string) (*corev1.Secret, error) {
+		for _, s := range secrets {
+			if s.Namespace == namespace && s.Name == name {
+				return s, nil
+			}
+		}
+		return nil, fmt.Errorf("secret %s/%s not found", namespace, name)
+	}
+}
+
+// TestBGPVIPPeersJSONFromCR locks the serialized transport: the Dev Preview
+// config.json schema for everything but passwords, which are written as
+// openshift-config Secret references. The dual-stack golden payload was
+// captured from a live cluster (openshift-network-operator/bgp-vip-config,
+// data["config.json"]).
+func TestBGPVIPPeersJSONFromCR(t *testing.T) {
+	goldenDualStack := `{"localASN":64512,"defaultPeers":[{"peerAddress":"192.168.111.1","peerASN":64513},{"peerAddress":"fd2e:6f44:5dd8:c956::1","peerASN":64513}],"apiVIPs":["192.168.111.5","fd2e:6f44:5dd8:c956::5"],"ingressVIPs":["192.168.111.4","fd2e:6f44:5dd8:c956::4"]}`
+
+	cases := []struct {
+		name     string
+		cr       *mcfgv1alpha1.BGPVIPConfig
+		infra    *configv1.Infrastructure
+		expected string
+		// expectedPeersFile is what the renderers must produce from the
+		// transport with the password Secret resolved: the pre-change
+		// payload, byte for byte.
+		expectedPeersFile string
+	}{
+		{
+			name:              "dual-stack, no overrides (live-cluster golden)",
+			cr:                buildBGPVIPConfigCR(),
+			infra:             buildInfra(withBareMetalVIPManagement("BGP"), withDualStackVIPs()),
+			expected:          goldenDualStack,
+			expectedPeersFile: goldenDualStack,
+		},
+		{
+			name: "enums, timers, port, password, communities and host overrides",
+			cr: buildBGPVIPConfigCR(func(cr *mcfgv1alpha1.BGPVIPConfig) {
+				cr.Spec.DefaultPeers = []mcfgv1alpha1.BGPVIPPeer{{
+					PeerAddress:          "192.168.111.1",
+					PeerASN:              64513,
+					PasswordSecret:       mcfgv1alpha1.BGPVIPPasswordSecret{Name: "bgp-peer-pw"},
+					Port:                 1790,
+					FailureDetection:     mcfgv1alpha1.FailureDetectionBFD,
+					PeerReachability:     mcfgv1alpha1.PeerReachabilityMultiHop,
+					HoldTimeSeconds:      90,
+					KeepaliveTimeSeconds: 30,
+				}}
+				cr.Spec.Communities = []mcfgv1alpha1.BGPCommunity{"64512:100", "64512:4200000000:300"}
+				cr.Spec.HostOverrides = []mcfgv1alpha1.BGPVIPHostPeers{{
+					Hostname: "master-0",
+					Peers: []mcfgv1alpha1.BGPVIPPeer{{
+						PeerAddress:      "192.168.111.2",
+						PeerASN:          64514,
+						FailureDetection: mcfgv1alpha1.FailureDetectionHoldTimer,
+						PeerReachability: mcfgv1alpha1.PeerReachabilityDirectlyConnected,
+						HoldTimeSeconds:  180,
+					}},
+				}}
+			}),
+			infra: buildInfra(withBareMetalVIPManagement("BGP")),
+			// HoldTimer / DirectlyConnected are the renderer defaults and stay
+			// absent, exactly as the installer's ConfigMap producer writes them;
+			// timers are bare seconds.
+			expected:          fullPeersTransport,
+			expectedPeersFile: legacyFullPeersFile,
+		},
+		{
+			name: "omitted enums and zero timers are absent",
+			cr: buildBGPVIPConfigCR(func(cr *mcfgv1alpha1.BGPVIPConfig) {
+				cr.Spec.DefaultPeers = []mcfgv1alpha1.BGPVIPPeer{{
+					PeerAddress: "192.168.111.1",
+					PeerASN:     64513,
+				}}
+			}),
+			infra:             buildInfra(withBareMetalVIPManagement("BGP")),
+			expected:          `{"localASN":64512,"defaultPeers":[{"peerAddress":"192.168.111.1","peerASN":64513}],"apiVIPs":["192.168.111.5"],"ingressVIPs":["192.168.111.4"]}`,
+			expectedPeersFile: `{"localASN":64512,"defaultPeers":[{"peerAddress":"192.168.111.1","peerASN":64513}],"apiVIPs":["192.168.111.5"],"ingressVIPs":["192.168.111.4"]}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := bgpVIPPeersJSONFromCR(tc.cr, tc.infra)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, got)
+			// The transport never carries a password.
+			assert.NotContains(t, got, "s3cret")
+			assert.NotContains(t, got, `"password"`)
+			// Sanity: the payload must be valid, compact JSON.
+			var buf bytes.Buffer
+			require.NoError(t, json.Compact(&buf, []byte(got)))
+			assert.Equal(t, got, buf.String())
+			// Rendering the transport reproduces the pre-change payload.
+			peersFile, err := ctrlcommon.ResolveBGPVIPPeersJSON(got, bgpSecretGetter(bgpPasswordSecret("bgp-peer-pw", []byte("s3cret"))))
+			require.NoError(t, err)
+			assert.Equal(t, tc.expectedPeersFile, peersFile)
+		})
+	}
+}
+
+// TestSyncBGPVIPPeersJSONValidation locks the operator's single validation
+// path: the referenced Secrets are checked by the shared resolver (output
+// discarded), each Secret is read once, and errors locate the peer by
+// position, never by its address or the override's hostname.
+func TestSyncBGPVIPPeersJSONValidation(t *testing.T) {
+	infra := buildInfra(withPlatformType(configv1.BareMetalPlatformType), withBareMetalVIPManagement("BGP"))
+	run := func(t *testing.T, cr *mcfgv1alpha1.BGPVIPConfig, secrets ...runtime.Object) (*mcfgv1.ControllerConfigSpec, *fake.Clientset, error) {
+		t.Helper()
+		var patched []byte
+		dynamicClient := bgpRenderedStatusRecorder(t, cr, &patched)
+		kubeClient := fake.NewSimpleClientset(secrets...)
+		optr := &Operator{
+			bgpVIPConfigLister: newBGPVIPConfigLister(t, cr),
+			bgpVIPConfigClient: dynamicClient.Resource(bgpVIPConfigGVR),
+			kubeClient:         kubeClient,
+		}
+		spec := &mcfgv1.ControllerConfigSpec{}
+		err := optr.syncBGPVIPPeersJSON(spec, infra)
+		return spec, kubeClient, err
+	}
+
+	t.Run("missing Secret on a default peer", func(t *testing.T) {
+		cr := buildBGPVIPConfigCR(func(cr *mcfgv1alpha1.BGPVIPConfig) {
+			cr.Spec.DefaultPeers = []mcfgv1alpha1.BGPVIPPeer{{PeerAddress: "192.168.111.1", PeerASN: 64513, PasswordSecret: mcfgv1alpha1.BGPVIPPasswordSecret{Name: "missing"}}}
+		})
+		spec, _, err := run(t, cr)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "defaultPeers[0]")
+		assert.Contains(t, err.Error(), "openshift-config/missing")
+		assert.NotContains(t, err.Error(), "192.168.111.1")
+		assert.Empty(t, spec.BGPVIPPeersJSON)
+	})
+
+	t.Run("missing Secret on a host override peer", func(t *testing.T) {
+		cr := buildBGPVIPConfigCR(func(cr *mcfgv1alpha1.BGPVIPConfig) {
+			cr.Spec.DefaultPeers = []mcfgv1alpha1.BGPVIPPeer{{PeerAddress: "192.168.111.1", PeerASN: 64513}}
+			cr.Spec.HostOverrides = []mcfgv1alpha1.BGPVIPHostPeers{{
+				Hostname: "master-0",
+				Peers: []mcfgv1alpha1.BGPVIPPeer{
+					{PeerAddress: "fd2e::1", PeerASN: 64514},
+					{PeerAddress: "fd2e::2", PeerASN: 64514, PasswordSecret: mcfgv1alpha1.BGPVIPPasswordSecret{Name: "missing"}},
+				},
+			}}
+		})
+		spec, _, err := run(t, cr)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "hostOverrides[0].peers[1]")
+		assert.NotContains(t, err.Error(), "fd2e::2")
+		assert.NotContains(t, err.Error(), "master-0")
+		assert.Empty(t, spec.BGPVIPPeersJSON)
+	})
+
+	t.Run("a shared Secret is read once and the resolved password is discarded", func(t *testing.T) {
+		cr := buildBGPVIPConfigCR(func(cr *mcfgv1alpha1.BGPVIPConfig) {
+			cr.Spec.DefaultPeers = []mcfgv1alpha1.BGPVIPPeer{
+				{PeerAddress: "192.168.111.1", PeerASN: 64513, PasswordSecret: mcfgv1alpha1.BGPVIPPasswordSecret{Name: "shared"}},
+				{PeerAddress: "192.168.111.3", PeerASN: 64513},
+			}
+			cr.Spec.HostOverrides = []mcfgv1alpha1.BGPVIPHostPeers{{
+				Hostname: "master-0",
+				Peers:    []mcfgv1alpha1.BGPVIPPeer{{PeerAddress: "192.168.111.2", PeerASN: 64514, PasswordSecret: mcfgv1alpha1.BGPVIPPasswordSecret{Name: "shared"}}},
+			}}
+		})
+		spec, kubeClient, err := run(t, cr, bgpPasswordSecret("shared", []byte("s3cret")))
+		require.NoError(t, err)
+		gets := 0
+		for _, a := range kubeClient.Actions() {
+			if a.GetVerb() == "get" && a.GetResource().Resource == "secrets" {
+				gets++
+			}
+		}
+		assert.Equal(t, 1, gets)
+		assert.NotContains(t, spec.BGPVIPPeersJSON, "s3cret")
+		assert.Contains(t, spec.BGPVIPPeersJSON, `"passwordSecret":{"name":"shared","namespace":"openshift-config"}`)
+	})
+}
+
+func newBGPVIPConfigLister(t *testing.T, crs ...*mcfgv1alpha1.BGPVIPConfig) dynamiclister.Lister {
+	t.Helper()
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	for _, cr := range crs {
+		content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(cr)
+		require.NoError(t, err)
+		require.NoError(t, indexer.Add(&unstructured.Unstructured{Object: content}))
+	}
+	return dynamiclister.New(indexer, bgpVIPConfigGVR)
+}
+
+// bgpRenderedStatusRecorder wires a fake dynamic client that records the
+// BGPVIPConfig status server-side apply.
+func bgpRenderedStatusRecorder(t *testing.T, cr *mcfgv1alpha1.BGPVIPConfig, patched *[]byte) *fakedynamic.FakeDynamicClient {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, mcfgv1alpha1.AddToScheme(scheme))
+	var objs []runtime.Object
+	if cr != nil {
+		objs = append(objs, cr)
+	}
+	dynamicClient := fakedynamic.NewSimpleDynamicClient(scheme, objs...)
+	dynamicClient.PrependReactor("patch", "bgpvipconfigs", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		patchAction := action.(clienttesting.PatchAction)
+		assert.Equal(t, "status", action.GetSubresource(), "status subresource expected")
+		assert.Equal(t, types.ApplyPatchType, patchAction.GetPatchType(), "server-side apply expected")
+		*patched = patchAction.GetPatch()
+		content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(cr)
+		require.NoError(t, err)
+		return true, &unstructured.Unstructured{Object: content}, nil
+	})
+	return dynamicClient
+}
+
+// renderedCondition decodes the single Rendered condition from a recorded
+// BGPVIPConfig status apply.
+func renderedCondition(t *testing.T, patched []byte) map[string]interface{} {
+	t.Helper()
+	var applied map[string]interface{}
+	require.NoError(t, json.Unmarshal(patched, &applied))
+	status := applied["status"].(map[string]interface{})
+	// The API has no status-level observedGeneration; the condition
+	// carries it and nothing else may be written.
+	assert.NotContains(t, status, "observedGeneration")
+	conds := status["conditions"].([]interface{})
+	require.Len(t, conds, 1)
+	cond := conds[0].(map[string]interface{})
+	assert.Equal(t, mcfgv1alpha1.BGPVIPConfigRendered, cond["type"])
+	return cond
+}
+
 func TestSyncBGPVIPPeersJSON(t *testing.T) {
-	compactJSON := `{"localASN":64512,"defaultPeers":[{"peerAddress":"192.168.111.1","peerASN":64513}]}`
-	prettyJSON := `{
-  "localASN": 64512,
-  "defaultPeers": [
-    {
-      "peerAddress": "192.168.111.1",
-      "peerASN": 64513
-    }
-  ]
-}`
+	goldenJSON := `{"localASN":64512,"defaultPeers":[{"peerAddress":"192.168.111.1","peerASN":64513},{"peerAddress":"fd2e:6f44:5dd8:c956::1","peerASN":64513}],"apiVIPs":["192.168.111.5"],"ingressVIPs":["192.168.111.4"]}`
+	withPasswordSecret := func(cr *mcfgv1alpha1.BGPVIPConfig) {
+		cr.Spec.DefaultPeers = []mcfgv1alpha1.BGPVIPPeer{{
+			PeerAddress:    "192.168.111.1",
+			PeerASN:        64513,
+			PasswordSecret: mcfgv1alpha1.BGPVIPPasswordSecret{Name: "bgp-peer-pw"},
+		}}
+	}
 	cases := []struct {
 		name                    string
 		infra                   *configv1.Infrastructure
-		configMap               *corev1.ConfigMap
+		cr                      *mcfgv1alpha1.BGPVIPConfig
+		secrets                 []runtime.Object
 		expectError             bool
+		expectRenderFailed      string
+		ccApplyError            error
 		expectedBGPVIPPeersJSON string
+		expectedRendered        *metav1.ConditionStatus
 	}{
 		{
 			name:  "non-BareMetal platform is a no-op",
@@ -243,7 +528,7 @@ func TestSyncBGPVIPPeersJSON(t *testing.T) {
 		{
 			// User-managed load balancer: BGP mode without VIPs renders
 			// keepalived-neither-BGP, and the peers ingestion must not
-			// degrade the operator over the (rightfully) absent ConfigMap.
+			// degrade the operator over the (rightfully) absent CR.
 			name: "BGP without VIPs is a no-op",
 			infra: buildInfra(withPlatformType(configv1.BareMetalPlatformType), withBareMetalVIPManagement("BGP"),
 				func(infra *configv1.Infrastructure) {
@@ -251,54 +536,122 @@ func TestSyncBGPVIPPeersJSON(t *testing.T) {
 				}),
 		},
 		{
-			name:                    "BGP enabled with ConfigMap present",
+			name:                    "BGP enabled with BGPVIPConfig present",
 			infra:                   buildInfra(withPlatformType(configv1.BareMetalPlatformType), withBareMetalVIPManagement("BGP")),
-			configMap:               buildBGPVIPConfigMap(compactJSON),
-			expectedBGPVIPPeersJSON: compactJSON,
+			cr:                      buildBGPVIPConfigCR(),
+			expectedBGPVIPPeersJSON: goldenJSON,
+			expectedRendered:        ptr.To(metav1.ConditionTrue),
 		},
 		{
-			name:                    "BGP enabled with pretty-printed ConfigMap payload is compacted",
+			name:                    "ControllerConfig apply failure reports Rendered=False",
 			infra:                   buildInfra(withPlatformType(configv1.BareMetalPlatformType), withBareMetalVIPManagement("BGP")),
-			configMap:               buildBGPVIPConfigMap(prettyJSON),
-			expectedBGPVIPPeersJSON: compactJSON,
+			cr:                      buildBGPVIPConfigCR(),
+			ccApplyError:            errors.New("controllerconfigs is forbidden"),
+			expectedBGPVIPPeersJSON: goldenJSON,
+			expectedRendered:        ptr.To(metav1.ConditionFalse),
 		},
 		{
-			name:        "BGP enabled with missing ConfigMap degrades",
-			infra:       buildInfra(withPlatformType(configv1.BareMetalPlatformType), withBareMetalVIPManagement("BGP")),
-			expectError: true,
+			name:             "BGP enabled with missing BGPVIPConfig degrades",
+			infra:            buildInfra(withPlatformType(configv1.BareMetalPlatformType), withBareMetalVIPManagement("BGP")),
+			expectError:      true,
+			expectedRendered: nil, // no CR to write status to
 		},
 		{
-			name:        "BGP enabled with malformed payload degrades",
-			infra:       buildInfra(withPlatformType(configv1.BareMetalPlatformType), withBareMetalVIPManagement("BGP")),
-			configMap:   buildBGPVIPConfigMap("{not json"),
-			expectError: true,
+			name:                    "peer passwordSecret is written as an openshift-config reference",
+			infra:                   buildInfra(withPlatformType(configv1.BareMetalPlatformType), withBareMetalVIPManagement("BGP")),
+			cr:                      buildBGPVIPConfigCR(withPasswordSecret),
+			secrets:                 []runtime.Object{bgpPasswordSecret("bgp-peer-pw", []byte("s3cret"))},
+			expectedBGPVIPPeersJSON: simplePeersTransport,
+			expectedRendered:        ptr.To(metav1.ConditionTrue),
 		},
 		{
-			name:        "BGP enabled with empty config.json payload degrades",
-			infra:       buildInfra(withPlatformType(configv1.BareMetalPlatformType), withBareMetalVIPManagement("BGP")),
-			configMap:   buildBGPVIPConfigMap(""),
-			expectError: true,
+			// Missing/invalid password Secret => render error (Degraded),
+			// Rendered=False reported at render time, nothing rendered for
+			// the ControllerConfig (the last good one is kept).
+			name:               "missing password Secret degrades and reports Rendered=False",
+			infra:              buildInfra(withPlatformType(configv1.BareMetalPlatformType), withBareMetalVIPManagement("BGP")),
+			cr:                 buildBGPVIPConfigCR(withPasswordSecret),
+			expectError:        true,
+			expectRenderFailed: "openshift-config/bgp-peer-pw",
+		},
+		{
+			name:               "invalid password Secret degrades without surfacing its contents",
+			infra:              buildInfra(withPlatformType(configv1.BareMetalPlatformType), withBareMetalVIPManagement("BGP")),
+			cr:                 buildBGPVIPConfigCR(withPasswordSecret),
+			secrets:            []runtime.Object{bgpPasswordSecret("bgp-peer-pw", bytes.Repeat([]byte(bgpLeakMarker), 5))},
+			expectError:        true,
+			expectRenderFailed: "80-byte TCP MD5 limit",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			sharedInformer := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0)
-			cmInformer := sharedInformer.Core().V1().ConfigMaps()
-			if tc.configMap != nil {
-				require.NoError(t, cmInformer.Informer().GetIndexer().Add(tc.configMap))
+			var crs []*mcfgv1alpha1.BGPVIPConfig
+			if tc.cr != nil {
+				crs = append(crs, tc.cr)
 			}
+			var patched []byte
+			dynamicClient := bgpRenderedStatusRecorder(t, tc.cr, &patched)
 			optr := &Operator{
-				clusterCmLister: cmInformer.Lister(),
+				bgpVIPConfigLister: newBGPVIPConfigLister(t, crs...),
+				bgpVIPConfigClient: dynamicClient.Resource(bgpVIPConfigGVR),
+				kubeClient:         fake.NewSimpleClientset(tc.secrets...),
 			}
 			spec := &mcfgv1.ControllerConfigSpec{}
+			// Pre-seed a stale pending report: every sync must clear it so a
+			// deleted CR or a disabled feature cannot be re-reported.
+			optr.bgpVIPConfigToReport = &mcfgv1alpha1.BGPVIPConfig{}
 			err := optr.syncBGPVIPPeersJSON(spec, tc.infra)
 			if tc.expectError {
 				assert.Error(t, err)
 				assert.Empty(t, spec.BGPVIPPeersJSON)
+			} else {
+				assert.NoError(t, err)
+				assert.Equal(t, tc.expectedBGPVIPPeersJSON, spec.BGPVIPPeersJSON)
+			}
+			specJSON, jsonErr := json.Marshal(spec)
+			require.NoError(t, jsonErr)
+			assert.NotContains(t, string(specJSON), "s3cret")
+			assert.NotContains(t, string(specJSON), bgpLeakMarker)
+			if tc.expectRenderFailed != "" {
+				// A render failure with a readable CR reports
+				// Rendered=False/RenderFailed immediately, and leaves no
+				// pending report behind.
+				require.NotNil(t, patched, "a Rendered=False status apply is expected at render time")
+				cond := renderedCondition(t, patched)
+				assert.Equal(t, string(metav1.ConditionFalse), cond["status"])
+				assert.Equal(t, "RenderFailed", cond["reason"])
+				assert.Contains(t, cond["message"], tc.expectRenderFailed)
+				assert.NotContains(t, cond["message"], bgpLeakMarker)
+				assert.NotContains(t, err.Error(), bgpLeakMarker)
+				assert.Nil(t, optr.bgpVIPConfigToReport, "no pending report after a render failure")
 				return
 			}
-			assert.NoError(t, err)
-			assert.Equal(t, tc.expectedBGPVIPPeersJSON, spec.BGPVIPPeersJSON)
+			// Rendered must not be reported by the render step itself: the
+			// status write only happens after the ControllerConfig apply
+			// outcome is known (live validation caught Rendered=True while
+			// the fleet still ran the previous generation's peers).
+			assert.Nil(t, patched, "no status write expected before the ControllerConfig apply")
+			optr.reportBGPVIPConfigRendered(tc.ccApplyError)
+			if tc.expectedRendered == nil {
+				assert.Nil(t, patched, "no status write expected")
+				assert.Nil(t, optr.bgpVIPConfigToReport, "the stale pending report must have been cleared by the sync")
+				return
+			}
+			require.NotNil(t, patched, "a status apply is expected")
+			cond := renderedCondition(t, patched)
+			assert.Equal(t, string(*tc.expectedRendered), cond["status"])
+			assert.Equal(t, float64(tc.cr.Generation), cond["observedGeneration"])
+			if *tc.expectedRendered == metav1.ConditionFalse {
+				assert.Equal(t, "RenderFailed", cond["reason"])
+				assert.Contains(t, cond["message"], "controllerconfigs is forbidden")
+			}
+			// The pending report is consumed exactly once: the pointer is
+			// cleared, and a second ControllerConfig apply (without a fresh
+			// render) must not re-apply status from a stale CR.
+			assert.Nil(t, optr.bgpVIPConfigToReport, "pending report must be cleared after being consumed")
+			patched = nil
+			optr.reportBGPVIPConfigRendered(tc.ccApplyError)
+			assert.Nil(t, patched, "a second ControllerConfig apply must not re-report status")
 		})
 	}
 }
@@ -428,147 +781,6 @@ func TestMachineOSBuilderSecretReconciliation(t *testing.T) {
 			secrets, err := kubeClient.CoreV1().Secrets(ctrlcommon.MCONamespace).List(context.TODO(), metav1.ListOptions{})
 			assert.NoError(t, err)
 			assert.ElementsMatch(t, secrets.Items, tc.expectedMCOSecrets)
-		})
-	}
-}
-
-// newNamespacedIndexer returns an indexer configured with the namespace index,
-// as required by the namespaced core listers (Secrets, ServiceAccounts).
-func newNamespacedIndexer(t *testing.T, objs ...interface{}) cache.Indexer {
-	t.Helper()
-	idx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
-	for _, o := range objs {
-		require.NoError(t, idx.Add(o), "could not add %T to the test indexer", o)
-	}
-	return idx
-}
-
-// TestGetImageRegistryPullSecretsIRIMerge verifies that getImageRegistryPullSecrets
-// merges InternalReleaseImage (IRI) registry credentials into the assembled
-// image-registry pull secret when IRI is in use, and leaves the secret untouched
-// when IRI is absent. This blob feeds ControllerConfig.Spec.InternalRegistryPullSecret,
-// which the daemon writes to /etc/mco/internal-registry-pull-secret.json for the
-// OS-update image-pull path.
-func TestGetImageRegistryPullSecretsIRIMerge(t *testing.T) {
-	const (
-		baseDomain  = "example.com"
-		iriPassword = "s3cr3t"
-	)
-	expectedIRIAuth := base64.StdEncoding.EncodeToString([]byte(ctrlcommon.IRIRegistryUsername + ":" + iriPassword))
-	iriAPIIntHost := "api-int." + baseDomain + ":22625"
-	iriLocalHost := "localhost:22625"
-
-	// Common fixtures independent of whether IRI is enabled.
-	imageRegistryCO := &configv1.ClusterOperator{ObjectMeta: metav1.ObjectMeta{Name: "image-registry"}}
-	clusterDNS := &configv1.DNS{
-		ObjectMeta: metav1.ObjectMeta{Name: "cluster"},
-		Spec:       configv1.DNSSpec{BaseDomain: baseDomain},
-	}
-	// machine-os-puller SA with no image pull secrets; the cluster pull secret
-	// alone keeps the assembled "auths" map non-empty so the merge path runs.
-	machineOSPullerSA := &corev1.ServiceAccount{
-		ObjectMeta: metav1.ObjectMeta{Name: "machine-os-puller", Namespace: ctrlcommon.MCONamespace},
-	}
-	populatedPullSecretContent := `{"auths":{"registry.example.com":{"auth":"` +
-		base64.StdEncoding.EncodeToString([]byte("user:pass")) + `"}}}`
-
-	// IRI-specific fixtures.
-	iriInstance := &mcfgv1.InternalReleaseImage{
-		ObjectMeta: metav1.ObjectMeta{Name: ctrlcommon.InternalReleaseImageInstanceName},
-	}
-	iriAuthSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: ctrlcommon.InternalReleaseImageAuthSecretName, Namespace: ctrlcommon.MCONamespace},
-		Data:       map[string][]byte{"password": []byte(iriPassword)},
-	}
-	controllerConfig := &mcfgv1.ControllerConfig{
-		ObjectMeta: metav1.ObjectMeta{Name: ctrlcommon.ControllerConfigName},
-		Spec: mcfgv1.ControllerConfigSpec{
-			DNS: &configv1.DNS{Spec: configv1.DNSSpec{BaseDomain: baseDomain}},
-		},
-	}
-
-	cases := []struct {
-		name string
-		// pullSecretContent is the raw ".dockerconfigjson" of the cluster pull secret.
-		pullSecretContent string
-		iriEnabled        bool
-		// ccAbsent drops ControllerConfig from the lister, as on a cluster that
-		// has not rendered its first one yet.
-		ccAbsent bool
-		// expectNil asserts getImageRegistryPullSecrets returns a nil secret,
-		// used for the empty-"auths" ("don't roll config") path.
-		expectNil bool
-	}{
-		{name: "IRI absent - pull secret unchanged", pullSecretContent: populatedPullSecretContent, iriEnabled: false},
-		{name: "IRI present - credentials merged", pullSecretContent: populatedPullSecretContent, iriEnabled: true},
-		// The base domain comes from the cluster DNS object, so a missing
-		// ControllerConfig must not fail the whole pull-secret assembly.
-		{name: "ControllerConfig absent - credentials still merged", pullSecretContent: populatedPullSecretContent, iriEnabled: true, ccAbsent: true},
-		// With no image-pull secrets on the SA and an empty cluster pull secret,
-		// the assembled "auths" map is empty. Even with IRI enabled the function
-		// must return nil rather than emitting a secret carrying only IRI creds.
-		{name: "empty auths with IRI enabled - returns nil", pullSecretContent: "{}", iriEnabled: true, expectNil: true},
-	}
-
-	for _, tc := range cases {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			mcoSecretObjs := []interface{}{}
-			iriObjs := []interface{}{}
-			if tc.iriEnabled {
-				mcoSecretObjs = append(mcoSecretObjs, iriAuthSecret)
-				iriObjs = append(iriObjs, iriInstance)
-			}
-			ccObjs := []interface{}{controllerConfig}
-			if tc.ccAbsent {
-				ccObjs = nil
-			}
-
-			clusterPullSecret := helpers.NewDockerCfgJSONSecret(ctrlcommon.GlobalPullSecretName, ctrlcommon.OpenshiftConfigNamespace, tc.pullSecretContent)
-
-			optr := &Operator{
-				namespace:             ctrlcommon.MCONamespace,
-				clusterOperatorLister: configlistersv1.NewClusterOperatorLister(newNamespacedIndexer(t, imageRegistryCO)),
-				dnsLister:             configlistersv1.NewDNSLister(newNamespacedIndexer(t, clusterDNS)),
-				mcoSALister:           corev1listers.NewServiceAccountLister(newNamespacedIndexer(t, machineOSPullerSA)),
-				mcoSecretLister:       corev1listers.NewSecretLister(newNamespacedIndexer(t, mcoSecretObjs...)),
-				ocSecretLister:        corev1listers.NewSecretLister(newNamespacedIndexer(t, clusterPullSecret)),
-				ccLister:              mcplister.NewControllerConfigLister(newNamespacedIndexer(t, ccObjs...)),
-				iriLister:             mcplister.NewInternalReleaseImageLister(newNamespacedIndexer(t, iriObjs...)),
-			}
-
-			raw, err := optr.getImageRegistryPullSecrets()
-			assert.NoError(t, err)
-
-			if tc.expectNil {
-				// Empty "auths": nothing to roll, so no secret is emitted (and
-				// IRI creds are not emitted on their own).
-				assert.Nil(t, raw)
-				return
-			}
-			assert.NotEmpty(t, raw)
-
-			var parsed struct {
-				Auths map[string]struct {
-					Auth string `json:"auth"`
-				} `json:"auths"`
-			}
-			assert.NoError(t, json.Unmarshal(raw, &parsed))
-
-			// The original registry entry is always present.
-			assert.Contains(t, parsed.Auths, "registry.example.com")
-
-			if tc.iriEnabled {
-				assert.Contains(t, parsed.Auths, iriAPIIntHost, "expected api-int IRI auth entry to be merged")
-				assert.Contains(t, parsed.Auths, iriLocalHost, "expected localhost IRI auth entry to be merged")
-				assert.Equal(t, expectedIRIAuth, parsed.Auths[iriAPIIntHost].Auth)
-				assert.Equal(t, expectedIRIAuth, parsed.Auths[iriLocalHost].Auth)
-			} else {
-				assert.NotContains(t, parsed.Auths, iriAPIIntHost, "IRI auth entry must not be present when IRI is absent")
-				assert.NotContains(t, parsed.Auths, iriLocalHost, "IRI auth entry must not be present when IRI is absent")
-			}
 		})
 	}
 }
@@ -1555,4 +1767,207 @@ func TestFRRConfTemplateTimersAndPort(t *testing.T) {
 	assert.Contains(t, string(day2), "{{`{{- if and .HoldTime .KeepaliveTime}}`}}")
 	assert.Contains(t, string(day2), "port {{`{{.Port}}`}}")
 	assert.Contains(t, string(day2), "disable-connected-check")
+}
+
+func TestGetTrustedBundle(t *testing.T) {
+	userA := newTrustedBundleTestCA(t, "user-a")
+	userB := newTrustedBundleTestCA(t, "user-b")
+	proxyA := newTrustedBundleTestCA(t, "proxy-a")
+	proxyB := newTrustedBundleTestCA(t, "proxy-b")
+
+	const proxyCAName = "proxy-ca"
+	proxyWithTrustedCA := func(name string) *configv1.Proxy {
+		return &configv1.Proxy{Spec: configv1.ProxySpec{TrustedCA: configv1.ConfigMapNameReference{Name: name}}}
+	}
+
+	cases := []struct {
+		name                string
+		configMaps          []*corev1.ConfigMap
+		proxy               *configv1.Proxy
+		expectedBundle      []byte
+		expectedCommonNames []string
+		expectedError       string
+	}{
+		{
+			// Both inputs already end with a newline, so the merged bytes must be exactly
+			// the plain concatenation that has always been rendered.
+			name: "both bundles end with a newline",
+			configMaps: []*corev1.ConfigMap{
+				trustedBundleConfigMap("user-ca-bundle", userA),
+				trustedBundleConfigMap(proxyCAName, proxyA),
+			},
+			proxy:               proxyWithTrustedCA(proxyCAName),
+			expectedBundle:      joinPEM(userA, proxyA),
+			expectedCommonNames: []string{"user-a", "proxy-a"},
+		},
+		{
+			name: "user bundle without a trailing newline",
+			configMaps: []*corev1.ConfigMap{
+				trustedBundleConfigMap("user-ca-bundle", noTrailingNewline(userA)),
+				trustedBundleConfigMap(proxyCAName, proxyA),
+			},
+			proxy:               proxyWithTrustedCA(proxyCAName),
+			expectedBundle:      joinPEM(noTrailingNewline(userA), []byte("\n"), proxyA),
+			expectedCommonNames: []string{"user-a", "proxy-a"},
+		},
+		{
+			// Without a separator, the last user certificate and the first proxy certificate
+			// are fused and dropped while the others still parse, so the loss is partial.
+			name: "multi-certificate bundles without trailing newlines",
+			configMaps: []*corev1.ConfigMap{
+				trustedBundleConfigMap("user-ca-bundle", noTrailingNewline(joinPEM(userA, userB))),
+				trustedBundleConfigMap(proxyCAName, noTrailingNewline(joinPEM(proxyA, proxyB))),
+			},
+			proxy:               proxyWithTrustedCA(proxyCAName),
+			expectedBundle:      joinPEM(noTrailingNewline(joinPEM(userA, userB)), []byte("\n"), noTrailingNewline(joinPEM(proxyA, proxyB))),
+			expectedCommonNames: []string{"user-a", "user-b", "proxy-a", "proxy-b"},
+		},
+		{
+			name:                "user bundle only, without a proxy",
+			configMaps:          []*corev1.ConfigMap{trustedBundleConfigMap("user-ca-bundle", noTrailingNewline(userA))},
+			proxy:               nil,
+			expectedBundle:      noTrailingNewline(userA),
+			expectedCommonNames: []string{"user-a"},
+		},
+		{
+			name:                "user bundle only, proxy without a trusted CA",
+			configMaps:          []*corev1.ConfigMap{trustedBundleConfigMap("user-ca-bundle", noTrailingNewline(userA))},
+			proxy:               proxyWithTrustedCA(""),
+			expectedBundle:      noTrailingNewline(userA),
+			expectedCommonNames: []string{"user-a"},
+		},
+		{
+			name:                "proxy bundle only",
+			configMaps:          []*corev1.ConfigMap{trustedBundleConfigMap(proxyCAName, noTrailingNewline(proxyA))},
+			proxy:               proxyWithTrustedCA(proxyCAName),
+			expectedBundle:      noTrailingNewline(proxyA),
+			expectedCommonNames: []string{"proxy-a"},
+		},
+		{
+			name:                "proxy trusted CA references user-ca-bundle",
+			configMaps:          []*corev1.ConfigMap{trustedBundleConfigMap("user-ca-bundle", noTrailingNewline(userA))},
+			proxy:               proxyWithTrustedCA("user-ca-bundle"),
+			expectedBundle:      noTrailingNewline(userA),
+			expectedCommonNames: []string{"user-a"},
+		},
+		{
+			name: "empty user bundle with a proxy bundle",
+			configMaps: []*corev1.ConfigMap{
+				trustedBundleConfigMap("user-ca-bundle", nil),
+				trustedBundleConfigMap(proxyCAName, noTrailingNewline(proxyA)),
+			},
+			proxy:               proxyWithTrustedCA(proxyCAName),
+			expectedBundle:      noTrailingNewline(proxyA),
+			expectedCommonNames: []string{"proxy-a"},
+		},
+		{
+			name:  "no trust bundles configured",
+			proxy: proxyWithTrustedCA(""),
+		},
+		{
+			name:          "invalid user bundle",
+			configMaps:    []*corev1.ConfigMap{trustedBundleConfigMap("user-ca-bundle", []byte("not a certificate"))},
+			proxy:         nil,
+			expectedError: "configmap openshift-config/user-ca-bundle doesn't have a valid PEM bundle",
+		},
+		{
+			name: "invalid proxy bundle",
+			configMaps: []*corev1.ConfigMap{
+				trustedBundleConfigMap("user-ca-bundle", userA),
+				trustedBundleConfigMap(proxyCAName, []byte("not a certificate")),
+			},
+			proxy:         proxyWithTrustedCA(proxyCAName),
+			expectedError: "configmap openshift-config/proxy-ca doesn't have a valid PEM bundle",
+		},
+		{
+			name:          "missing proxy trusted CA configmap",
+			configMaps:    []*corev1.ConfigMap{trustedBundleConfigMap("user-ca-bundle", userA)},
+			proxy:         proxyWithTrustedCA(proxyCAName),
+			expectedError: `"proxy-ca" not found`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := fake.NewSimpleClientset()
+			cmInformer := informers.NewSharedInformerFactory(client, 0).Core().V1().ConfigMaps()
+			for _, cm := range tc.configMaps {
+				require.NoError(t, cmInformer.Informer().GetIndexer().Add(cm))
+			}
+			optr := &Operator{
+				clusterCmLister: cmInformer.Lister(),
+			}
+
+			trustBundle, err := optr.getTrustedBundle(tc.proxy)
+			if tc.expectedError != "" {
+				require.ErrorContains(t, err, tc.expectedError)
+				return
+			}
+			require.NoError(t, err)
+			// Compare as strings so that a mismatch is printed as readable PEM.
+			assert.Equal(t, string(tc.expectedBundle), string(trustBundle))
+			assert.Equal(t, tc.expectedCommonNames, trustedBundleCommonNames(t, trustBundle))
+		})
+	}
+}
+
+// newTrustedBundleTestCA returns a PEM-encoded, self-signed CA certificate with the given
+// CommonName. The encoded block always ends with a newline.
+func newTrustedBundleTestCA(t *testing.T, commonName string) []byte {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(time.Now().UnixNano()),
+		Subject:               pkix.Name{CommonName: commonName},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	require.NoError(t, err)
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+// trustedBundleCommonNames decodes every PEM block in bundle, in order, and returns the
+// CommonName of each certificate. pem.Decode skips data it cannot decode, so a certificate
+// lost to a malformed block boundary shows up as a missing name; any undecodable data left
+// after the last block fails the test.
+func trustedBundleCommonNames(t *testing.T, bundle []byte) []string {
+	t.Helper()
+	var names []string
+	rest := bundle
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		require.Equal(t, "CERTIFICATE", block.Type)
+		cert, err := x509.ParseCertificate(block.Bytes)
+		require.NoError(t, err)
+		names = append(names, cert.Subject.CommonName)
+	}
+	require.Empty(t, string(bytes.TrimSpace(rest)), "trust bundle has undecodable data after the last certificate")
+	return names
+}
+
+// trustedBundleConfigMap returns an openshift-config ConfigMap that holds bundle under the
+// ca-bundle.crt key, the way user-ca-bundle and proxy trusted CA ConfigMaps are stored.
+func trustedBundleConfigMap(name string, bundle []byte) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ctrlcommon.OpenshiftConfigNamespace, Name: name},
+		Data:       map[string]string{"ca-bundle.crt": string(bundle)},
+	}
+}
+
+// joinPEM concatenates parts into a newly allocated slice.
+func joinPEM(parts ...[]byte) []byte {
+	return bytes.Join(parts, nil)
+}
+
+// noTrailingNewline returns b without its trailing newlines.
+func noTrailingNewline(b []byte) []byte {
+	return bytes.TrimRight(b, "\n")
 }

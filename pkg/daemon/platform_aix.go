@@ -11,15 +11,18 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
-	ign3types "github.com/coreos/ignition/v2/config/v3_5/types"
+	ign3types "github.com/coreos/ignition/v2/config/v3_6/types"
 	mcfgv1 "github.com/openshift/api/machineconfiguration/v1"
 	ctrlcommon "github.com/openshift/machine-config-operator/pkg/controller/common"
 	"github.com/openshift/machine-config-operator/pkg/daemon/aix"
 	"github.com/openshift/machine-config-operator/pkg/daemon/constants"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 )
 
@@ -28,9 +31,17 @@ const (
 	hostSSHKeyPath = constants.CoreUserSSHPath + "/authorized_keys"
 	// Removed users are locked rather than given an empty (passwordless) entry.
 	deconfiguredPasswordHash = aix.LockedPassword
+	// There is no Ignition: the daemon itself applies the initial config.
+	hostProvisionedByIgnition = false
+	// initialConfigHint ends the error messages about a missing initial config.
+	initialConfigHint = "; run install-mcd.sh with -c RENDERED_CONFIG, the name that" +
+		" \"oc get mcp POOL -o jsonpath={.spec.configuration.name}\" prints for the pool of the node (see docs/aix.md)"
 
 	// aixCommandTimeout bounds a single SRC operation (stop, start, refresh).
 	aixCommandTimeout = 5 * time.Minute
+
+	// rebootFailureWait is for how many seconds a failing shutdown is noticed.
+	rebootFailureWait = 30
 )
 
 var (
@@ -45,11 +56,15 @@ func aixContext() (context.Context, context.CancelFunc) {
 // rebootCommand reboots the node with shutdown -Fr. Like systemd-run on Linux,
 // the shutdown runs detached so that reboot() returns and the daemon can wait
 // to be stopped by the shutdown sequence (/etc/rc.shutdown stops SRC
-// subsystems, including the kubelet and this daemon). There is no ostree
-// finalization to order against on AIX.
+// subsystems, including the kubelet and this daemon). It only waits long enough
+// to report a shutdown that fails. There is no ostree finalization to order
+// against on AIX.
 func rebootCommand(rationale string, _ bool) *exec.Cmd {
 	klog.Infof("Rebooting AIX node: %s", rationale)
-	return exec.Command("/usr/bin/sh", "-c", aix.CmdNohup+" "+aix.CmdShutdown+" -Fr >/dev/null 2>&1 &")
+	cmd := exec.Command("/usr/bin/sh", "-c", aix.RebootScript(aix.CmdShutdown, aix.RebootLog, rebootFailureWait))
+	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	return cmd
 }
 
 // getBootID derives a boot identifier from the system boot record.
@@ -140,9 +155,7 @@ func mkdirAsCoreUser(dir string) error {
 }
 
 func getUserPasswordHash(user string) (string, error) {
-	ctx, cancel := aixContext()
-	defer cancel()
-	return aix.GetPasswordHash(ctx, aixRunner, user), nil
+	return aix.GetPasswordHash(user), nil
 }
 
 func setUserPasswordHash(user, hash string) error {
@@ -220,7 +233,10 @@ func validateMachineConfigForHost(mc *mcfgv1.MachineConfig) error {
 	if err != nil {
 		return fmt.Errorf("parsing Ignition config of %s: %w", mc.Name, err)
 	}
-	return aix.ValidateMachineConfig(mc, &ign)
+	if err := aix.ValidateMachineConfig(mc, &ign); err != nil {
+		return err
+	}
+	return aix.ValidateUsers(&ign, constants.CoreUserName, constants.CoreGroupName, user.Lookup, user.LookupGroup)
 }
 
 // validateIgnitionForHost applies the AIX checks to a bare Ignition config
@@ -247,4 +263,15 @@ func adjustDiffForHost(diff *machineConfigDiff) {
 	diff.extensions = false
 	diff.oclEnabled = false
 	diff.revertFromOCL = false
+}
+
+// reportIgnoredOSUpdate makes it visible that the node gets the files of
+// newConfig but not its OS image: it will count as updated with its old OS.
+func (dn *Daemon) reportIgnoredOSUpdate(oldConfig, newConfig *mcfgv1.MachineConfig) {
+	if newConfig.Spec.OSImageURL == "" || oldConfig.Spec.OSImageURL == newConfig.Spec.OSImageURL {
+		return
+	}
+	msg := fmt.Sprintf("The AIX level of this node is not managed by the cluster: config %s has a new osImageURL, which is ignored; update AIX and the node binaries separately", newConfig.GetName())
+	logSystem("%s", msg)
+	dn.maybeEventf(corev1.EventTypeWarning, "OSUpdateIgnored", "%s", msg)
 }

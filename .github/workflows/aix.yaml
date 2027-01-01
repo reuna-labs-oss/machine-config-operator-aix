@@ -1,0 +1,38 @@
+# Builds the AIX port of the machine-config-daemon; see docs/aix.md.
+name: AIX
+on:
+  push:
+    branches: [aix-port]
+  pull_request:
+permissions:
+  contents: read
+env:
+  CGO_ENABLED: "0"
+  GOFLAGS: -mod=vendor
+jobs:
+  machine-config-daemon:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Shell syntax
+        run: dash -n hack/aix/install-mcd.sh && bash -n hack/aix/mcd-kubeconfig.sh
+      - name: Unit tests of the AIX host layer
+        run: go test ./pkg/daemon/aix
+      - name: Cross-build
+        run: |
+          make machine-config-daemon-aix
+          magic=$(head -c 2 _output/aix/ppc64/machine-config-daemon | od -An -tx1 | tr -d ' ')
+          [ "$magic" = 01f7 ] || { echo "not a 64-bit AIX executable: $magic"; exit 1; }
+      # -copylocks=false: upstream's pinned_image_set_test.go fails that check.
+      - name: Vet and compile the daemon's tests for AIX
+        env:
+          GOOS: aix
+          GOARCH: ppc64
+        run: |
+          go vet -copylocks=false -tags containers_image_openpgp ./pkg/daemon/... ./cmd/machine-config-daemon
+          go test -c -o /dev/null -tags containers_image_openpgp ./pkg/daemon
+      - name: Vet the daemon for Linux
+        run: go vet -copylocks=false -tags containers_image_openpgp ./pkg/daemon

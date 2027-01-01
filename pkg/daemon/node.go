@@ -41,12 +41,24 @@ func (dn *Daemon) loadNodeAnnotations(node *corev1.Node) (*corev1.Node, error) {
 
 			return dn.nodeWriter.SetAnnotations(annos)
 		}
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("node %s has no %s annotation, and neither %s nor %s exists, so its initial config is unknown%s",
+				node.Name, constants.CurrentMachineConfigAnnotationKey, constants.InitialNodeAnnotationsFilePath, dn.currentConfigPath, initialConfigHint)
+		}
 		return nil, err
 	}
 
 	var initial map[string]string
 	if err := json.Unmarshal(d, &initial); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal initial annotations: %w", err)
+	}
+
+	// Someone typed the name of the config, so check it before it becomes an
+	// annotation: from then on this file is ignored.
+	if !hostProvisionedByIgnition {
+		if _, err := dn.mcLister.Get(initial[constants.CurrentMachineConfigAnnotationKey]); err != nil {
+			return nil, fmt.Errorf("getting the initial config named in %s: %w%s", constants.InitialNodeAnnotationsFilePath, err, initialConfigHint)
+		}
 	}
 
 	klog.Infof("Setting initial node config: %s", initial[constants.CurrentMachineConfigAnnotationKey])

@@ -19,6 +19,8 @@ spec:
           # "Managed by the OpenShift Machine Config Operator\n"
           source: data:,Managed%20by%20the%20OpenShift%20Machine%20Config%20Operator%0A
 ---
+# Needs the user and group "core" on the node, which install-mcd.sh creates.
+# Without them the node goes Degraded.
 apiVersion: machineconfiguration.openshift.io/v1
 kind: MachineConfig
 metadata:

@@ -88,11 +88,15 @@ type SRC struct {
 	StopTimeout time.Duration
 	// StartTimeout is how long a subsystem may take to become active.
 	StartTimeout time.Duration
+	// SettleTime is how long a started subsystem must stay active, under the
+	// same PID, to count as started. SRC reports a daemon active as soon as
+	// it is forked, also one that exits at once over a bad configuration.
+	SettleTime time.Duration
 }
 
 // NewSRC returns an SRC with defaults suitable for node services.
 func NewSRC(r Runner) *SRC {
-	return &SRC{Runner: r, PollInterval: time.Second, StopTimeout: 90 * time.Second, StartTimeout: 60 * time.Second}
+	return &SRC{Runner: r, PollInterval: time.Second, StopTimeout: 90 * time.Second, StartTimeout: 60 * time.Second, SettleTime: 10 * time.Second}
 }
 
 // Status returns the current status of a subsystem.
@@ -110,7 +114,8 @@ func (s *SRC) Status(ctx context.Context, name string) (SubsystemStatus, error) 
 	return ParseLssrc(out)
 }
 
-// Start starts a subsystem and waits until SRC reports it active.
+// Start starts a subsystem and waits until SRC reports it active and it has
+// stayed so for SettleTime.
 func (s *SRC) Start(ctx context.Context, name string) error {
 	st, err := s.Status(ctx, name)
 	if err != nil {
@@ -122,7 +127,28 @@ func (s *SRC) Start(ctx context.Context, name string) error {
 	if out, err := s.Runner.Run(ctx, CmdStartsrc, "-s", name); err != nil && !hasMessageCode(out, msgSubsystemActive) {
 		return fmt.Errorf("starting SRC subsystem %s: %w", name, err)
 	}
-	return s.waitFor(ctx, name, s.StartTimeout, func(st SubsystemStatus) bool { return st.State == StateActive })
+	var started SubsystemStatus
+	if err := s.waitFor(ctx, name, s.StartTimeout, func(st SubsystemStatus) bool {
+		started = st
+		return st.State == StateActive
+	}); err != nil {
+		return err
+	}
+	for waited := time.Duration(0); waited < s.SettleTime; waited += s.PollInterval {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(s.PollInterval):
+		}
+		st, err := s.Status(ctx, name)
+		if err != nil {
+			return err
+		}
+		if st.State != StateActive || st.PID != started.PID {
+			return fmt.Errorf("SRC subsystem %s exited right after it was started; see its log", name)
+		}
+	}
+	return nil
 }
 
 // Stop stops a subsystem, escalating to a forced stop (stopsrc -f) if a normal
